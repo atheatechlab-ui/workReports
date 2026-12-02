@@ -1,4 +1,5 @@
 import { ImportJob } from "../models/ImportJob.js";
+import { ImportJobItem } from "../models/ImportJobItem.js";
 import { processImportJob } from "./importProcessor.js";
 
 /**
@@ -39,15 +40,51 @@ class MongoImportWorker {
     }
   }
 
-  async resumeInterruptedJobs(ImportJobModel = ImportJob, processorFn = processImportJob) {
+  async resumeInterruptedJobs(
+    ImportJobModel = ImportJob,
+    processorFn = processImportJob,
+    ImportJobItemModel = ImportJobItem
+  ) {
     if (this.stopping) return [];
-    const interrupted = await ImportJobModel.find({
+    const activeInterrupted = await ImportJobModel.find({
       status: { $in: ["queued", "processing"] },
       cancelRequested: { $ne: true },
     })
       .sort({ createdAt: 1 })
-      .select("_id")
+      .select("_id createdAt")
       .lean();
+
+    let pendingJobIds = [];
+    if (typeof ImportJobItemModel?.distinct === "function") {
+      pendingJobIds = await ImportJobItemModel.distinct("jobId", { state: "pending" });
+    } else if (typeof ImportJobItemModel?.find === "function") {
+      const docs = await ImportJobItemModel.find({ state: "pending" })
+        .select("jobId")
+        .lean();
+      pendingJobIds = (docs || []).map((d) => d.jobId).filter(Boolean);
+    }
+
+    let orphaned = [];
+    if (pendingJobIds.length > 0) {
+      orphaned = await ImportJobModel.find({
+        _id: { $in: pendingJobIds },
+        status: {
+          $in: ["queued", "processing", "completed", "completed_with_errors", "failed"],
+        },
+        cancelRequested: { $ne: true },
+      })
+        .sort({ createdAt: 1 })
+        .select("_id createdAt")
+        .lean();
+    }
+
+    const byId = new Map();
+    for (const job of [...activeInterrupted, ...orphaned]) {
+      byId.set(String(job._id), job);
+    }
+    const interrupted = Array.from(byId.values()).sort(
+      (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
+    );
 
     if (interrupted.length > 0) {
       console.log(
@@ -140,9 +177,16 @@ export function notifyImportWorker(jobId) {
 }
 
 export async function resumeInterruptedImportJobs(models = {}) {
+  const jobItemModel =
+    models.ImportJobItem !== undefined
+      ? models.ImportJobItem
+      : models.ImportJob
+        ? null
+        : ImportJobItem;
   return singletonWorker.resumeInterruptedJobs(
     models.ImportJob || ImportJob,
-    models.processImportJob || processImportJob
+    models.processImportJob || processImportJob,
+    jobItemModel
   );
 }
 

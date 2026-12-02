@@ -327,6 +327,20 @@ function createMemoryModel(name, uniqueKeys = []) {
       }
       return { upsertedCount, modifiedCount };
     },
+    async distinct(field, filter = {}) {
+      const seen = new Set();
+      const values = [];
+      for (const d of docs) {
+        if (matchesFilter(d, filter) && d[field] !== undefined) {
+          const key = String(d[field]);
+          if (!seen.has(key)) {
+            seen.add(key);
+            values.push(d[field]);
+          }
+        }
+      }
+      return values;
+    },
     async aggregate(pipeline) {
       let current = [...docs];
       for (const stage of pipeline) {
@@ -1980,4 +1994,197 @@ test("standalone worker atomically claims queued jobs once, recovers interrupted
   assert.equal(connected, 1);
   assert.equal(disconnected, 1);
   assert.equal(worker.isStopping(), true);
+});
+
+test("submitImport commits all ImportJobItems before ImportJob becomes claimable, and pending items block completion & recover cleanly", async () => {
+  const { createImportService } = await import("../src/services/importService.js");
+  const { syncJobCounters } = await import("../src/workers/importProcessor.js");
+  const { claimNextQueuedJob, runWorkerPass } = await import("../worker.js");
+
+  const env = createTestEnvironment();
+  const { Client, Report, ImportJob, ImportJobItem, WorkEntry, FailedImportItem } = env.models;
+
+  const client = await Client.create({ name: "Race Guard Client", slug: "race-guard-client" });
+  const report = await Report.create({ clientId: client._id, title: "Race Guard Report" });
+
+  // Pre-seed one duplicate URL in WorkEntry to verify duplicate handling during recovery & processing
+  const existingNorm = normalizeSocialUrl("https://www.instagram.com/reel/EXISTING1/");
+  await WorkEntry.create({
+    clientId: client._id,
+    reportId: report._id,
+    postUrl: existingNorm.originalUrl,
+    normalizedUrl: existingNorm.normalizedUrl,
+    platform: "Instagram",
+    date: "2026-12-01",
+    category: "Reel",
+    status: "Published",
+  });
+
+  // Wrap JobItemModel.insertMany with a realistic delay while a worker polls concurrently
+  const originalInsertMany = ImportJobItem.insertMany.bind(ImportJobItem);
+  let sawItemsOnClaim = false;
+  let prematureClaim = null;
+  let pollingActive = true;
+
+  ImportJobItem.insertMany = async (items) => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return originalInsertMany(items);
+  };
+
+  const service = createImportService({
+    Client,
+    Report,
+    WorkEntry,
+    ImportJob,
+    ImportJobItem,
+    FailedImportItem,
+    enqueueImportJob: async () => ({ id: "deferred", driver: "mongodb_deferred" }),
+  });
+
+  const pollPromise = (async () => {
+    while (pollingActive) {
+      const claimed = await claimNextQueuedJob(env.models);
+      if (claimed) {
+        prematureClaim = claimed;
+        const itemCountAtClaim = await ImportJobItem.countDocuments({ jobId: claimed._id });
+        sawItemsOnClaim = itemCountAtClaim === 3;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  })();
+
+  const submittedJob = await service.submitImport({
+    clientId: String(client._id),
+    reportId: String(report._id),
+    sourceType: "bulk_paste",
+    rows: [
+      { rowIndex: 1, url: "https://www.instagram.com/reel/EXISTING1/" },
+      { rowIndex: 2, url: "https://www.instagram.com/reel/NEW_ONE1/" },
+      { rowIndex: 3, url: "https://www.instagram.com/p/NEW_TWO2/" },
+      { rowIndex: 4, url: "https://www.instagram.com/reel/NEW_THREE3/" },
+    ],
+  });
+
+  // Wait up to 300ms for polling loop to claim the newly submitted queued job
+  for (let i = 0; i < 60 && !prematureClaim; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  pollingActive = false;
+  await pollPromise;
+  ImportJobItem.insertMany = originalInsertMany;
+
+  assert.ok(prematureClaim, "Worker polling loop must claim the queued job once committed");
+  assert.equal(String(prematureClaim._id), String(submittedJob.id));
+  assert.equal(
+    sawItemsOnClaim,
+    true,
+    "All 3 ImportJobItem docs must already exist before ImportJob is claimable"
+  );
+
+  // Guard 1: syncJobCounters(stringId, ..., { finalize: true }) must NEVER mark completed while pending > 0
+  const unfinalized = await syncJobCounters(String(submittedJob.id), env.models, {
+    finalize: true,
+  });
+  assert.equal(unfinalized.status, "queued");
+  assert.equal(unfinalized.finishedAt, null);
+  assert.equal(unfinalized.pending, 3);
+
+  // Guard 2: Simulate an affected historical stuck job (incorrectly marked completed while items remain pending)
+  await ImportJob.updateOne(
+    { _id: prematureClaim._id },
+    {
+      $set: {
+        status: "completed",
+        finishedAt: new Date(),
+        processed: 0,
+        successful: 0,
+        pending: 0,
+      },
+    }
+  );
+
+  // Guard 3: Interrupt recovery pass after 1 item, then resume in a second recovery pass
+  let fetchedInPass1 = 0;
+  let stopAfterFirst = false;
+  const mockMeta = {
+    async fetchPostMetrics({ normalizedUrl, inferredCategory }) {
+      return {
+        platform: "Instagram",
+        category: inferredCategory,
+        pagePostId: normalizedUrl.split("/").pop(),
+        page: "Test Creator",
+        deliverable: normalizedUrl,
+        caption: `Caption for ${normalizedUrl}`,
+        publishedAt: "2026-12-01T12:00:00Z",
+        likes: 100,
+        comments: 10,
+        views: 1500,
+        metricStatus: "verified",
+      };
+    },
+  };
+
+  await runWorkerPass({
+    models: env.models,
+    recover: true,
+    shouldStop: () => stopAfterFirst,
+    processJob: async (id, opts) => {
+      return processImportJob(id, {
+        ...opts,
+        delayMs: 0,
+        concurrency: 1,
+        batchSize: 1,
+        flushSize: 1,
+        metaApiService: {
+          async fetchPostMetrics(req) {
+            fetchedInPass1 += 1;
+            const res = await mockMeta.fetchPostMetrics(req);
+            if (fetchedInPass1 >= 1) {
+              stopAfterFirst = true;
+            }
+            return res;
+          },
+        },
+      });
+    },
+  });
+
+  const pausedJob = await ImportJob.findById(prematureClaim._id);
+  assert.equal(pausedJob.status, "processing", "Interrupted job must remain processing, not completed");
+  assert.equal(pausedJob.finishedAt, null);
+  assert.equal(pausedJob.successful, 1);
+  assert.equal(pausedJob.pending, 2);
+
+  // Pass 2: Recover remaining 2 pending items and complete cleanly
+  await runWorkerPass({
+    models: env.models,
+    recover: true,
+    processJob: async (id, opts) =>
+      processImportJob(id, {
+        ...opts,
+        delayMs: 0,
+        concurrency: 2,
+        batchSize: 5,
+        metaApiService: mockMeta,
+      }),
+  });
+
+  const completedJob = await ImportJob.findById(prematureClaim._id);
+  assert.equal(completedJob.status, "completed");
+  assert.ok(completedJob.finishedAt instanceof Date);
+  assert.equal(completedJob.total, 4);
+  assert.equal(completedJob.duplicate, 1);
+  assert.equal(completedJob.successful, 3);
+  assert.equal(completedJob.failed, 0);
+  assert.equal(completedJob.pending, 0);
+  assert.equal(completedJob.processed, 4);
+
+  const savedEntries = await WorkEntry.find({ reportId: report._id });
+  assert.equal(savedEntries.length, 4, "Original entry + 3 newly processed links must exist");
+  const pendingRemaining = await ImportJobItem.countDocuments({
+    jobId: prematureClaim._id,
+    state: "pending",
+  });
+  assert.equal(pendingRemaining, 0);
 });

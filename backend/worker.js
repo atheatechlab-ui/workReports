@@ -6,7 +6,7 @@ import { ImportJob as ImportJobModel } from "./src/models/ImportJob.js";
 import { ImportJobItem as ImportJobItemModel } from "./src/models/ImportJobItem.js";
 import { FailedImportItem as FailedImportItemModel } from "./src/models/FailedImportItem.js";
 import { WorkEntry as WorkEntryModel } from "./src/models/WorkEntry.js";
-import { processImportJob } from "./src/workers/importProcessor.js";
+import { processImportJob, syncJobCounters } from "./src/workers/importProcessor.js";
 
 export const DEFAULT_POLL_INTERVAL_MS = 3000;
 
@@ -49,27 +49,90 @@ export async function claimNextQueuedJob(models = getDefaultModels()) {
 }
 
 /**
- * Finds interrupted in-flight jobs left in "processing" state (for example
- * after a worker restart) sorted oldest-first.
+ * Finds interrupted in-flight jobs left in "processing" state as well as any
+ * non-cancelled jobs that were prematurely finalized while ImportJobItem rows
+ * still remain in state: "pending", sorted oldest-first.
  */
 export async function findInterruptedJobs(models = getDefaultModels()) {
   const ImportJob = models.ImportJob || ImportJobModel;
-  const query = ImportJob.find({
+  const ImportJobItem = models.ImportJobItem || ImportJobItemModel;
+
+  const processingQuery = ImportJob.find({
     status: "processing",
     cancelRequested: { $ne: true },
   });
-  return typeof query?.sort === "function" ? query.sort({ createdAt: 1 }) : query;
+  const processingJobs =
+    (typeof processingQuery?.sort === "function"
+      ? await processingQuery.sort({ createdAt: 1 })
+      : await processingQuery) || [];
+
+  let pendingJobIds = [];
+  if (typeof ImportJobItem?.distinct === "function") {
+    pendingJobIds = await ImportJobItem.distinct("jobId", { state: "pending" });
+  } else if (typeof ImportJobItem?.find === "function") {
+    const pendingQuery = ImportJobItem.find({ state: "pending" });
+    const pendingDocs =
+      typeof pendingQuery?.select === "function"
+        ? await pendingQuery.select("jobId")
+        : await pendingQuery;
+    pendingJobIds = (pendingDocs || []).map((doc) => doc.jobId).filter(Boolean);
+  }
+
+  let orphanedJobs = [];
+  if (pendingJobIds.length > 0) {
+    const orphanQuery = ImportJob.find({
+      _id: { $in: pendingJobIds },
+      status: {
+        $in: ["processing", "completed", "completed_with_errors", "failed"],
+      },
+      cancelRequested: { $ne: true },
+    });
+    orphanedJobs =
+      (typeof orphanQuery?.sort === "function"
+        ? await orphanQuery.sort({ createdAt: 1 })
+        : await orphanQuery) || [];
+  }
+
+  const byId = new Map();
+  for (const job of [...processingJobs, ...orphanedJobs]) {
+    if (job?._id) {
+      byId.set(String(job._id), job);
+    }
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
+  );
 }
 
-async function markUnexpectedJobFailure(ImportJob, jobId, err, logger) {
+async function markUnexpectedJobFailure(models, jobId, err, logger) {
+  const ImportJob = models.ImportJob || ImportJobModel;
+  const message = err?.message || "Worker job processing failed";
   try {
+    const synced = await syncJobCounters(jobId, models, { finalize: false });
+    if (synced && synced.pending > 0) {
+      await ImportJob.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "queued",
+            finishedAt: null,
+            errorMessage: message,
+            error: message,
+          },
+        }
+      );
+      return;
+    }
+
     await ImportJob.updateOne(
-      { _id: jobId, status: "processing" },
+      { _id: jobId, status: { $in: ["processing", "queued"] } },
       {
         $set: {
           status: "failed",
           finishedAt: new Date(),
-          error: err?.message || "Worker job processing failed",
+          errorMessage: message,
+          error: message,
         },
       }
     );
@@ -82,7 +145,6 @@ async function markUnexpectedJobFailure(ImportJob, jobId, err, logger) {
 }
 
 async function executeClaimedJob(job, { models, processJob, shouldStop, isRecovery, logger }) {
-  const ImportJob = models.ImportJob || ImportJobModel;
   const label = isRecovery ? "Recovering interrupted" : "Processing";
   logger.log(`[Worker] ${label} import job ${job._id}`);
   try {
@@ -97,7 +159,7 @@ async function executeClaimedJob(job, { models, processJob, shouldStop, isRecove
       `[Worker] Error processing import job ${job._id}:`,
       err?.message || err
     );
-    await markUnexpectedJobFailure(ImportJob, job._id, err, logger);
+    await markUnexpectedJobFailure(models, job._id, err, logger);
   }
 }
 
@@ -112,13 +174,33 @@ export async function runWorkerPass({
   recover = false,
   logger = console,
 } = {}) {
+  const ImportJob = models.ImportJob || ImportJobModel;
   let processedJobs = 0;
 
   if (recover && !shouldStop()) {
     const interrupted = await findInterruptedJobs(models);
     for (const job of interrupted || []) {
       if (shouldStop()) break;
-      await executeClaimedJob(job, {
+      const claimedRecovery = await ImportJob.findOneAndUpdate(
+        {
+          _id: job._id,
+          status: {
+            $in: ["processing", "completed", "completed_with_errors", "failed"],
+          },
+          cancelRequested: { $ne: true },
+        },
+        {
+          $set: {
+            status: "processing",
+            finishedAt: null,
+            startedAt: job.startedAt || new Date(),
+          },
+        },
+        { returnDocument: "after" }
+      );
+      if (!claimedRecovery) continue;
+
+      await executeClaimedJob(claimedRecovery, {
         models,
         processJob,
         shouldStop,

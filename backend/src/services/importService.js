@@ -190,40 +190,18 @@ export function createImportService(deps = {}) {
         }
       }
 
-      // 3. Create ImportJob document
+      // 3. Persist ImportJobItem and FailedImportItem docs BEFORE creating the ImportJob
+      // as queued, so external polling workers never claim a job before its items exist.
       const insertStartedMs = performance.now();
-      const job = await JobModel.create({
-        clientId: client._id,
-        reportId: report._id,
-        sourceType,
-        fileName,
-        defaults: {
-          date: defaultDate,
-          category: defaultCategory,
-          status: defaultStatus,
-          member: defaultMember,
-        },
-        status: initialStatus,
-        total,
-        processed,
-        successful: 0,
-        failed: upfrontFailed,
-        duplicate,
-        upfrontDuplicates: duplicate,
-        upfrontFailed,
-        pending,
-        cancelled: 0,
-        finishedAt: pending === 0 ? new Date() : null,
-      });
+      const jobId = new mongoose.Types.ObjectId();
 
-      // 4. Bulk-insert eligible ImportJobItem docs in bounded parallel chunks
       if (eligibleItems.length > 0) {
         const itemChunks = [];
         for (let i = 0; i < eligibleItems.length; i += CHUNK_SIZE) {
           itemChunks.push(
             eligibleItems.slice(i, i + CHUNK_SIZE).map((item) => ({
               ...item,
-              jobId: job._id,
+              jobId,
               clientId: client._id,
               reportId: report._id,
               state: "pending",
@@ -240,14 +218,13 @@ export function createImportService(deps = {}) {
         );
       }
 
-      // 5. Persist upfront invalid-URL FailedImportItem docs
       if (invalidRows.length > 0) {
         const failChunks = [];
         for (let i = 0; i < invalidRows.length; i += CHUNK_SIZE) {
           failChunks.push(
             invalidRows.slice(i, i + CHUNK_SIZE).map((f) => ({
               ...f,
-              jobId: job._id,
+              jobId,
               clientId: client._id,
               reportId: report._id,
             }))
@@ -262,9 +239,44 @@ export function createImportService(deps = {}) {
           0
         );
       }
+
+      // 4. Create ImportJob document only after all child items are safely committed
+      let job;
+      try {
+        job = await JobModel.create({
+          _id: jobId,
+          clientId: client._id,
+          reportId: report._id,
+          sourceType,
+          fileName,
+          defaults: {
+            date: defaultDate,
+            category: defaultCategory,
+            status: defaultStatus,
+            member: defaultMember,
+          },
+          status: initialStatus,
+          total,
+          processed,
+          successful: 0,
+          failed: upfrontFailed,
+          duplicate,
+          upfrontDuplicates: duplicate,
+          upfrontFailed,
+          pending,
+          cancelled: 0,
+          finishedAt: pending === 0 ? new Date() : null,
+        });
+      } catch (err) {
+        await Promise.allSettled([
+          JobItemModel.deleteMany({ jobId }),
+          FailedModel.deleteMany({ jobId }),
+        ]);
+        throw err;
+      }
       const insertMs = Math.round(performance.now() - insertStartedMs);
 
-      // 6. Dispatch to MongoDB-backed background worker if any pending URLs remain
+      // 5. Dispatch to MongoDB-backed background worker if any pending URLs remain
       if (pending > 0) {
         await enqueueJob(job._id);
       }

@@ -589,15 +589,14 @@ export async function syncJobCounters(
   models = { ImportJob, ImportJobItem },
   { finalize = false, cancelled = false } = {}
 ) {
-  const [job, grouped] = await Promise.all([
-    models.ImportJob.findById(jobId).lean(),
-    models.ImportJobItem.aggregate([
-      { $match: { jobId } },
-      { $group: { _id: "$state", count: { $sum: 1 } } },
-    ]),
-  ]);
-
+  const job = await models.ImportJob.findById(jobId).lean();
   if (!job) return null;
+
+  // Match using job._id (ObjectId) rather than raw string jobId so aggregate() always matches.
+  const grouped = await models.ImportJobItem.aggregate([
+    { $match: { jobId: job._id } },
+    { $group: { _id: "$state", count: { $sum: 1 } } },
+  ]);
 
   const counts = {
     pending: 0,
@@ -615,6 +614,24 @@ export async function syncJobCounters(
 
   const totalDuplicates = (job.upfrontDuplicates || 0) + counts.duplicate;
   const totalFailed = (job.upfrontFailed || 0) + counts.failed;
+  const expectedItemDocs = Math.max(
+    0,
+    (job.total || 0) - (job.upfrontDuplicates || 0) - (job.upfrontFailed || 0)
+  );
+  const accountedItemDocs =
+    counts.pending +
+    counts.succeeded +
+    counts.failed +
+    counts.duplicate +
+    counts.cancelled;
+  const missingItemDocs =
+    !cancelled &&
+    !job.cancelRequested &&
+    accountedItemDocs === 0 &&
+    expectedItemDocs > 0
+      ? expectedItemDocs
+      : 0;
+  const effectivePending = Math.max(counts.pending, missingItemDocs);
   const processed =
     totalDuplicates + counts.succeeded + totalFailed + counts.cancelled;
 
@@ -622,26 +639,34 @@ export async function syncJobCounters(
     successful: counts.succeeded,
     failed: totalFailed,
     duplicate: totalDuplicates,
-    pending: counts.pending,
+    pending: effectivePending,
     cancelled: counts.cancelled,
     processed,
   };
 
   if (finalize) {
-    updateFields.finishedAt = new Date();
     if (cancelled || job.cancelRequested || counts.cancelled > 0) {
       updateFields.status = "cancelled";
+      updateFields.finishedAt = new Date();
+    } else if (effectivePending > 0) {
+      // Never mark a job completed/failed while any items remain pending.
+      // Return it to "queued" so the worker picks up and processes the remaining items.
+      updateFields.status = "queued";
+      updateFields.finishedAt = null;
     } else if (totalFailed > 0 && counts.succeeded === 0 && totalDuplicates === 0) {
       updateFields.status = "failed";
+      updateFields.finishedAt = new Date();
     } else if (totalFailed > 0) {
       updateFields.status = "completed_with_errors";
+      updateFields.finishedAt = new Date();
     } else {
       updateFields.status = "completed";
+      updateFields.finishedAt = new Date();
     }
   }
 
   return models.ImportJob.findByIdAndUpdate(
-    jobId,
+    job._id,
     { $set: updateFields },
     { returnDocument: "after" }
   );
