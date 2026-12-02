@@ -42,35 +42,70 @@ export function formatDateTime(isoString) {
  * Formats a metric value while strictly preserving unavailable (null/undefined)
  * metrics as "—" instead of fabricating 0.
  */
-export function resolveThumbnailUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return "";
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return "";
-
-  if (import.meta.env.VITE_USE_MOCK === "true") {
-    return trimmed;
-  }
-
+function isSocialPostUrl(rawUrl) {
   try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    const needsProxy =
-      host === "lookaside.fbsbx.com" ||
-      host.endsWith(".lookaside.fbsbx.com") ||
-      host === "fbcdn.net" ||
-      host.endsWith(".fbcdn.net") ||
-      host === "cdninstagram.com" ||
-      host.endsWith(".cdninstagram.com");
-
-    if (parsed.protocol === "https:" && needsProxy) {
-      const apiBase = (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, "");
-      return `${apiBase}/media/thumbnail?url=${encodeURIComponent(trimmed)}`;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
     }
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "instagram.com" ||
+      host.endsWith(".instagram.com") ||
+      host === "instagr.am" ||
+      host === "facebook.com" ||
+      host.endsWith(".facebook.com") ||
+      host === "fb.watch"
+    );
   } catch {
-    return trimmed;
+    return false;
+  }
+}
+
+export function resolveThumbnailUrl(rawUrl, postUrl = "") {
+  const apiBase = (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, "");
+  const isMock = import.meta.env.VITE_USE_MOCK === "true";
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+
+  if (trimmed) {
+    if (trimmed.startsWith("/") || trimmed.startsWith("data:image/")) {
+      return trimmed;
+    }
+
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        Boolean(parsed.hostname)
+      ) {
+        if (isMock) return trimmed;
+        const host = parsed.hostname.toLowerCase();
+        const needsProxy =
+          host === "lookaside.fbsbx.com" ||
+          host.endsWith(".lookaside.fbsbx.com") ||
+          host === "fbcdn.net" ||
+          host.endsWith(".fbcdn.net") ||
+          host === "cdninstagram.com" ||
+          host.endsWith(".cdninstagram.com") ||
+          host === "fbsbx.com" ||
+          host.endsWith(".fbsbx.com");
+
+        if (parsed.protocol === "https:" && needsProxy) {
+          return `${apiBase}/media/thumbnail?url=${encodeURIComponent(trimmed)}`;
+        }
+        return trimmed;
+      }
+    } catch {
+      // Malformed stored URL (e.g. "https:") — fall back via postUrl below
+    }
   }
 
-  return trimmed;
+  const trimmedPostUrl = typeof postUrl === "string" ? postUrl.trim() : "";
+  if (!isMock && trimmedPostUrl && isSocialPostUrl(trimmedPostUrl)) {
+    return `${apiBase}/media/thumbnail?postUrl=${encodeURIComponent(trimmedPostUrl)}`;
+  }
+
+  return "";
 }
 
 export function decodeDisplayText(rawText) {

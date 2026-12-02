@@ -40,6 +40,7 @@ export function ClientPostCard({ entry }) {
       <div className="relative h-32 w-full shrink-0 overflow-hidden bg-slate-100">
         <PostThumbnail
           src={entry.thumbnail}
+          postUrl={postLink}
           alt={titleText}
           isReel={isReel}
           iconClassName="h-8 w-8 opacity-80"

@@ -201,6 +201,30 @@ function decodeJsonStringLiteral(raw = "") {
   }
 }
 
+export function sanitizeThumbnailUrl(rawUrl = "") {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  const cleaned = cleanHtmlText(
+    rawUrl
+      .trim()
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\+\//g, "/")
+      .replace(/\\/g, "")
+  );
+  if (!cleaned) return "";
+  try {
+    const parsed = new URL(cleaned);
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      Boolean(parsed.hostname)
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject truncated values like "https:" or non-URL strings
+  }
+  return "";
+}
+
 function toPublicFacebookFetchUrl(postUrl = "") {
   try {
     const parsed = new URL(
@@ -297,6 +321,130 @@ export function extractFacebookTarget(postUrl = "") {
       isPhotoUrl: false,
     };
   }
+}
+
+function extractMetaTagContent(html = "", names = []) {
+  for (const name of names) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const forward = html.match(
+      new RegExp(
+        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`,
+        "i"
+      )
+    );
+    if (forward?.[1]) return forward[1];
+    const reversed = html.match(
+      new RegExp(
+        `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`,
+        "i"
+      )
+    );
+    if (reversed?.[1]) return reversed[1];
+  }
+  return "";
+}
+
+function extractInstagramJsonMetrics(html = "", { isReel = false } = {}) {
+  let detectedReel =
+    isReel ||
+    html.includes('"product_type":"clips"') ||
+    html.includes("video_duration") ||
+    html.includes('"is_video":true');
+  let views = null;
+  let likes = null;
+  let comments = null;
+  let pageName = "";
+  let thumbnail = "";
+  let caption = "";
+
+  if (detectedReel) {
+    const viewMatch =
+      html.match(/video_view_count[^\d]*(\d+)/i) ||
+      html.match(/play_count[^\d]*(\d+)/i);
+    if (viewMatch) views = Number.parseInt(viewMatch[1], 10);
+  }
+
+  const likesHiddenByCreator =
+    /likes? are hidden|like_and_view_counts_disabled["\\]*:\s*true/i.test(html);
+  const likeMatch =
+    html.match(/edge_liked_by[^\d-]*(-?\d+)/i) ||
+    html.match(/like_count[^\d-]*(-?\d+)/i);
+  if (likeMatch) {
+    const parsedLikes = Number.parseInt(likeMatch[1], 10);
+    if (parsedLikes > 0) {
+      likes = parsedLikes;
+    } else if (parsedLikes === 0 && !likesHiddenByCreator) {
+      const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
+      likes = textLikeMatch ? parseExactInteger(textLikeMatch[1]) : 0;
+    }
+  } else {
+    const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
+    if (textLikeMatch) likes = parseExactInteger(textLikeMatch[1]);
+  }
+
+  const commentMatch =
+    html.match(/edge_media_to_comment[^\d]*(\d+)/i) ||
+    html.match(/comment_count[^\d]*(\d+)/i);
+  if (commentMatch) {
+    comments = Number.parseInt(commentMatch[1], 10);
+  } else {
+    const textCommentMatch = html.match(/(\d[\d,.KMkm]*)\s*comments?/i);
+    if (textCommentMatch) {
+      comments = parseExactInteger(textCommentMatch[1]);
+    }
+  }
+
+  const ownerMatch = html.match(
+    /(?:\\*"|")username(?:\\*"|"):\s*(?:\\*"|")([a-zA-Z0-9_.]+)/i
+  );
+  if (ownerMatch) pageName = `@${ownerMatch[1]}`;
+
+  const displayUrlMatch =
+    html.match(
+      /display_url(?:\\*"|")\s*:\s*(?:\\*"|")(https?(?::\\*\/\\*\/)[^"\s<>]+?)(?:\\*"|")/i
+    ) ||
+    html.match(
+      /thumbnail_url(?:\\*"|")\s*:\s*(?:\\*"|")(https?(?::\\*\/\\*\/)[^"\s<>]+?)(?:\\*"|")/i
+    ) ||
+    html.match(
+      /<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+src=["']([^"']+)["']/i
+    ) ||
+    html.match(
+      /<img[^>]+src=["']([^"']+)["'][^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["']/i
+    );
+  if (displayUrlMatch?.[1]) {
+    thumbnail = sanitizeThumbnailUrl(displayUrlMatch[1]);
+  }
+
+  const captionJsonMatch = html.match(
+    /edge_media_to_caption[\s\S]{0,200}?"text"\s*:\s*"((?:[^"\\]|\\.)*)"/i
+  );
+  if (captionJsonMatch?.[1]) {
+    caption = decodeJsonStringLiteral(captionJsonMatch[1]);
+  } else {
+    const captionDivMatch = html.match(
+      /<div[^>]+class=["'][^"']*Caption["'][^>]*>([\s\S]*?)<\/div>/i
+    );
+    if (captionDivMatch) {
+      caption = cleanHtmlText(
+        captionDivMatch[1]
+          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+      );
+    }
+  }
+
+  return {
+    isReel: detectedReel,
+    views,
+    likes,
+    likesHidden: likesHiddenByCreator,
+    comments,
+    pageName,
+    thumbnail,
+    caption,
+  };
 }
 
 export class MetaApiService {
@@ -1353,7 +1501,6 @@ export class MetaApiService {
     let caption = "";
     let thumbnail = "";
     let pageName = fallbackPageName || "@instagram";
-    let isExplicitlyBroken = false;
 
     // Step 1: Public Instagram Embed (/embed/captioned/)
     try {
@@ -1367,97 +1514,25 @@ export class MetaApiService {
       });
       const html = String(res.data || "");
 
-      isExplicitlyBroken =
+      // Instagram returns an ebmMessage placeholder on /embed/captioned/ for embed-disabled
+      // or restricted posts even when the post itself is live and public on /reel/<shortcode>/.
+      const embedUnavailable =
         /link to this photo or video may be broken|post may have been removed|sorry, this page isn't available|page not found/i.test(
           html
         );
 
-      if (!isExplicitlyBroken) {
-        const isVideo =
-          html.includes('"product_type":"clips"') ||
-          html.includes("video_duration") ||
-          html.includes('"is_video":true') ||
-          isReel;
-        if (isVideo) isReel = true;
-
-        if (isReel) {
-          const viewMatch =
-            html.match(/video_view_count[^\d]*(\d+)/i) ||
-            html.match(/play_count[^\d]*(\d+)/i);
-          if (viewMatch) views = Number.parseInt(viewMatch[1], 10);
-        }
-
-        const likesHiddenByCreator =
-          /likes? are hidden|like_and_view_counts_disabled["\\]*:\s*true/i.test(
-            html
-          );
-        const likeMatch =
-          html.match(/edge_liked_by[^\d-]*(-?\d+)/i) ||
-          html.match(/like_count[^\d-]*(-?\d+)/i);
-        if (likeMatch) {
-          const parsedLikes = Number.parseInt(likeMatch[1], 10);
-          if (parsedLikes > 0) {
-            likes = parsedLikes;
-          } else if (parsedLikes === 0 && !likesHiddenByCreator) {
-            const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
-            likes = textLikeMatch ? parseExactInteger(textLikeMatch[1]) : 0;
-          }
-        } else {
-          const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
-          if (textLikeMatch) likes = parseExactInteger(textLikeMatch[1]);
-        }
-
-        const commentMatch =
-          html.match(/edge_media_to_comment[^\d]*(\d+)/i) ||
-          html.match(/comment_count[^\d]*(\d+)/i);
-        if (commentMatch) {
-          comments = Number.parseInt(commentMatch[1], 10);
-        } else {
-          const textCommentMatch = html.match(/(\d[\d,.KMkm]*)\s*comments?/i);
-          if (textCommentMatch) {
-            comments = parseExactInteger(textCommentMatch[1]);
-          }
-        }
-
-        const ownerMatch = html.match(
-          /(?:\\*"|")username(?:\\*"|"):\s*(?:\\*"|")([a-zA-Z0-9_.]+)/i
-        );
-        if (ownerMatch) pageName = `@${ownerMatch[1]}`;
-
-        const displayUrlMatch =
-          html.match(/display_url["\\]*:\s*["\\]*([^"\\]+)/i) ||
-          html.match(
-            /<img[^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+src=["']([^"']+)["']/i
-          ) ||
-          html.match(
-            /<img[^>]+src=["']([^"']+)["'][^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["']/i
-          ) ||
-          html.match(
-            /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i
-          );
-        if (displayUrlMatch) {
-          thumbnail = cleanHtmlText(
-            displayUrlMatch[1].replace(/\\u0026/g, "&").replace(/\\/g, "")
-          );
-        }
-
-        const captionJsonMatch = html.match(
-          /edge_media_to_caption[\s\S]{0,200}?"text"\s*:\s*"((?:[^"\\]|\\.)*)"/i
-        );
-        if (captionJsonMatch && captionJsonMatch[1]) {
-          caption = decodeJsonStringLiteral(captionJsonMatch[1]);
-        } else {
-          const captionDivMatch = html.match(
-            /<div[^>]+class=["'][^"']*Caption["'][^>]*>([\s\S]*?)<\/div>/i
-          );
-          if (captionDivMatch) {
-            caption = cleanHtmlText(
-              captionDivMatch[1]
-                .replace(/<br\s*\/?>/gi, "\n")
-                .replace(/<[^>]+>/g, " ")
-                .replace(/\s+/g, " ")
-            );
-          }
+      if (!embedUnavailable) {
+        const extracted = extractInstagramJsonMetrics(html, { isReel });
+        isReel = extracted.isReel;
+        if (extracted.views !== null) views = extracted.views;
+        if (extracted.likes !== null) likes = extracted.likes;
+        if (extracted.comments !== null) comments = extracted.comments;
+        if (extracted.pageName) pageName = extracted.pageName;
+        if (extracted.thumbnail) thumbnail = extracted.thumbnail;
+        if (extracted.caption) caption = extracted.caption;
+        if (!thumbnail) {
+          const embedOgImg = extractMetaTagContent(html, ["og:image"]);
+          if (embedOgImg) thumbnail = sanitizeThumbnailUrl(embedOgImg);
         }
       }
     } catch (err) {
@@ -1465,58 +1540,95 @@ export class MetaApiService {
       if (classified.retryable) throw classified;
     }
 
-    // Step 2: OpenGraph crawler fallback when metrics, thumbnail, or caption are missing
+    // Step 2: Canonical post OpenGraph + SSR extraction whenever metrics, thumbnail, or caption are missing.
+    // Must still run even if /embed/captioned/ returned an embed-disabled placeholder.
     if (
-      !isExplicitlyBroken &&
-      ((likes === null && comments === null && (!isReel || views === null)) ||
-        !thumbnail ||
-        !caption)
+      (likes === null && comments === null && (!isReel || views === null)) ||
+      !thumbnail ||
+      !caption
     ) {
       try {
         const ogUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/`;
         const ogRes = await this.publicHttp.get(ogUrl, {
           headers: {
-            "User-Agent": "Twitterbot/1.0",
+            "User-Agent":
+              "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
             Accept:
               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
           },
         });
         const ogHtml = String(ogRes.data || "");
 
-        const ogDesc = ogHtml.match(
-          /<meta[^>]+(?:property|name)=["'](?:og:description|description)["'][^>]+content=["']([^"']+)["']/i
-        );
-        if (ogDesc) {
-          const descContent = cleanHtmlText(ogDesc[1]);
+        const extractedOgJson = extractInstagramJsonMetrics(ogHtml, { isReel });
+        const isGenericPageName =
+          !pageName || pageName === "@instagram" || pageName === "Instagram Page";
+        if (extractedOgJson.isReel) isReel = true;
+        if (views === null && extractedOgJson.views !== null) {
+          views = extractedOgJson.views;
+        }
+        if (likes === null && extractedOgJson.likes !== null) {
+          likes = extractedOgJson.likes;
+        }
+        if (comments === null && extractedOgJson.comments !== null) {
+          comments = extractedOgJson.comments;
+        }
+        if (isGenericPageName && extractedOgJson.pageName) {
+          pageName = extractedOgJson.pageName;
+        }
+        if (!thumbnail && extractedOgJson.thumbnail) {
+          thumbnail = extractedOgJson.thumbnail;
+        }
+        if (!caption && extractedOgJson.caption) {
+          caption = extractedOgJson.caption;
+        }
+
+        const rawOgDesc = extractMetaTagContent(ogHtml, [
+          "og:description",
+          "description",
+        ]);
+        if (rawOgDesc) {
+          const descContent = cleanHtmlText(rawOgDesc);
           const likeM = descContent.match(/(\d[\d,.KMkm]*)\s*likes?/i);
           const commM = descContent.match(/(\d[\d,.KMkm]*)\s*comments?/i);
           const userM = descContent.match(/-\s*@?([a-zA-Z0-9_.]+)\s+on\s+/i);
-          const capM = descContent.match(/:\s*"([^"]+)"\s*\.?$/);
+          const capM = descContent.match(/:\s*"([\s\S]+)"\s*\.?$/);
 
-          if (likes === null && likeM) likes = parseExactInteger(likeM[1]);
+          if (likes === null && !extractedOgJson.likesHidden && likeM) {
+            likes = parseExactInteger(likeM[1]);
+          }
           if (comments === null && commM) {
             comments = parseExactInteger(commM[1]);
           }
-          if (pageName === "@instagram" && userM) pageName = `@${userM[1]}`;
+          if (
+            (!pageName ||
+              pageName === "@instagram" ||
+              pageName === "Instagram Page") &&
+            userM
+          ) {
+            pageName = `@${userM[1]}`;
+          }
           if (!caption && capM) caption = capM[1].trim();
         }
 
         if (!thumbnail) {
-          const ogImg = ogHtml.match(
-            /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i
-          );
-          if (ogImg) thumbnail = cleanHtmlText(ogImg[1]);
+          const ogImg = extractMetaTagContent(ogHtml, ["og:image"]);
+          if (ogImg) thumbnail = sanitizeThumbnailUrl(ogImg);
         }
 
-        if (pageName === "@instagram") {
-          const ogTitle = ogHtml.match(
-            /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i
-          );
+        if (
+          !pageName ||
+          pageName === "@instagram" ||
+          pageName === "Instagram Page"
+        ) {
+          const ogTitle = extractMetaTagContent(ogHtml, ["og:title"]);
           if (ogTitle) {
-            const author = cleanHtmlText(ogTitle[1])
+            const author = cleanHtmlText(ogTitle)
               .split(/\s+on Instagram/i)[0]
               .trim();
-            if (author) pageName = author;
+            if (author && author.toLowerCase() !== "instagram") {
+              pageName = author;
+            }
           }
         }
       } catch (ogErr) {
@@ -1591,6 +1703,96 @@ export class MetaApiService {
       fetchedAt: now,
       lastUpdatedAt: now,
     };
+  }
+
+  /**
+   * Resolves a genuine live cover image URL from a public Instagram or Facebook
+   * post URL without failing when engagement metrics are hidden or unavailable.
+   */
+  async fetchPublicThumbnailUrl(postUrl = "") {
+    if (!postUrl || typeof postUrl !== "string") return "";
+
+    if (/instagram\.com|instagr\.am/i.test(postUrl)) {
+      const shortcode = extractInstagramShortcode(postUrl);
+      if (!shortcode) return "";
+      const isReel = /\/reels?\//i.test(postUrl);
+
+      try {
+        const embedUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/embed/captioned/`;
+        const res = await this.publicHttp.get(embedUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0",
+            Accept:
+              "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          },
+        });
+        const html = String(res.data || "");
+        const extracted = extractInstagramJsonMetrics(html, { isReel });
+        if (extracted.thumbnail) return extracted.thumbnail;
+        const embedOgImg = sanitizeThumbnailUrl(
+          extractMetaTagContent(html, ["og:image"])
+        );
+        if (embedOgImg) return embedOgImg;
+      } catch {
+        // Continue to canonical OpenGraph fallback
+      }
+
+      try {
+        const ogUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/`;
+        const ogRes = await this.publicHttp.get(ogUrl, {
+          headers: {
+            "User-Agent":
+              "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            Accept:
+              "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+        });
+        const ogHtml = String(ogRes.data || "");
+        const extracted = extractInstagramJsonMetrics(ogHtml, { isReel });
+        if (extracted.thumbnail) return extracted.thumbnail;
+        const ogImg = sanitizeThumbnailUrl(
+          extractMetaTagContent(ogHtml, ["og:image"])
+        );
+        if (ogImg) return ogImg;
+      } catch {
+        return "";
+      }
+      return "";
+    }
+
+    if (/facebook\.com|fb\.watch/i.test(postUrl)) {
+      try {
+        const fetchUrl = toPublicFacebookFetchUrl(postUrl);
+        const res = await this.publicHttp.get(fetchUrl, {
+          headers: {
+            "User-Agent":
+              "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            Accept:
+              "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+        });
+        const html = String(res.data || "");
+        const imgMatch =
+          html.match(/"photo_image":\s*\{\s*"uri":\s*"((?:[^"\\]|\\.)+)"/i) ||
+          html.match(/"image":\s*\{\s*"uri":\s*"((?:[^"\\]|\\.)+)"/i);
+        if (imgMatch?.[1]) {
+          const parsed = sanitizeThumbnailUrl(
+            decodeJsonStringLiteral(imgMatch[1])
+          );
+          if (parsed) return parsed;
+        }
+        const ogImg = sanitizeThumbnailUrl(
+          extractMetaTagContent(html, ["og:image"])
+        );
+        if (ogImg) return ogImg;
+      } catch {
+        return "";
+      }
+    }
+
+    return "";
   }
 
   buildMockResponse({

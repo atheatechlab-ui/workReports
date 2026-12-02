@@ -10,6 +10,24 @@ function httpError(message, statusCode = 400) {
   return Object.assign(new Error(message), { statusCode });
 }
 
+function sanitizePublicThumbnail(rawUrl = "") {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      Boolean(parsed.hostname)
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // Discard malformed stored values like "https:" so preview can fall back via postUrl
+  }
+  return "";
+}
+
 export function generatePreviewToken(clientName = "report") {
   const slug =
     String(clientName)
@@ -639,7 +657,7 @@ export function createReportService(models = {}) {
         platform: entry.platform,
         deliverable: entry.deliverable,
         caption: entry.caption || "",
-        thumbnail: entry.thumbnail || "",
+        thumbnail: sanitizePublicThumbnail(entry.thumbnail),
         date: entry.date,
         category: entry.category,
         pagePostId: entry.pagePostId || "",

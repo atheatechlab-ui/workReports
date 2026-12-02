@@ -484,6 +484,7 @@ export function WorkEntriesTable({
                                 >
                                   <PostThumbnail
                                     src={entry.thumbnail}
+                                    postUrl={entry.postUrl || entry.url}
                                     alt={displayTitle}
                                     isReel={isReel}
                                     iconClassName="h-4 w-4 opacity-80"
@@ -766,6 +767,7 @@ export function WorkEntriesTable({
               <div className="relative h-64 w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
                 <PostThumbnail
                   src={previewEntry.thumbnail}
+                  postUrl={previewEntry.postUrl || previewEntry.url}
                   alt={
                     decodeDisplayText(
                       previewEntry.deliverable || previewEntry.caption

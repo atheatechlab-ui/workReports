@@ -2188,3 +2188,304 @@ test("submitImport commits all ImportJobItems before ImportJob becomes claimable
   });
   assert.equal(pendingRemaining, 0);
 });
+
+test("Instagram Reels with embed-disabled placeholder fall back to canonical OpenGraph metrics, keep unavailable views null, classify 429 retryable, and save valid WorkEntries", async () => {
+  const { createImportService } = await import("../src/services/importService.js");
+  const env = createTestEnvironment();
+  const { Client, Report, WorkEntry, FailedImportItem, ImportJob, ImportJobItem } = env.models;
+
+  const client = await Client.create({ name: "IG Embed Fallback Client", slug: "ig-embed-fallback" });
+  const report = await Report.create({ clientId: client._id, title: "IG Embed Fallback Report" });
+
+  const igEmbedMeta = new MetaApiService({
+    publicHttpClient: {
+      async get(url) {
+        if (url.includes("/embed/captioned/")) {
+          // Instagram returns ebmMessage even on live public Reels when embeds are restricted
+          return {
+            status: 200,
+            data: '<div class="ebmMessage">The link to this photo or video may be broken, or the post may have been removed.</div>',
+          };
+        }
+        if (url.includes("DfCw2v1kVug")) {
+          return {
+            status: 200,
+            data: `<html>
+              <meta name="description" content="0 likes, 0 comments - papify.in on October 28, 2026: &quot;Blockbuster &quot;debut&quot; alert!&quot;. " />
+              <meta property="og:title" content="Papify on Instagram: &quot;Blockbuster debut alert!&quot;" />
+              <meta property="og:image" content="https://scontent.cdninstagram.com/reel-thumb-1.jpg" />
+            </html>`,
+          };
+        }
+        if (url.includes("DfCXQXsiFp8")) {
+          return {
+            status: 200,
+            data: `<html>
+              <meta content="7 likes, 1 comments - papify.in on October 28, 2026: &quot;Market debut&quot;." name="description" />
+              <meta property="og:image" content="https://scontent.cdninstagram.com/reel-thumb-2.jpg" />
+            </html>`,
+          };
+        }
+        if (url.includes("RateLimited99")) {
+          const err = new Error("Request failed with status code 429");
+          err.response = { status: 429 };
+          throw err;
+        }
+        // Genuinely unavailable/deleted post has no public metrics on the canonical page either
+        return {
+          status: 200,
+          data: "<html><title>Page Not Found • Instagram</title></html>",
+        };
+      },
+    },
+  });
+
+  // 1. Direct fetchInstagramPublic on embed-disabled live Reel with 0 likes, 0 comments & generic fallback pageName
+  const zeroReel = await igEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://instagram.com/reel/DfCw2v1kVug/",
+    inferredCategory: "Reel",
+    pageName: "Instagram Page",
+    pagePostId: "DfCw2v1kVug",
+  });
+  assert.equal(zeroReel.likes, 0);
+  assert.equal(zeroReel.comments, 0);
+  assert.equal(zeroReel.views, null, "Unavailable Reel views must remain null");
+  assert.equal(zeroReel.page, "@papify.in");
+  assert.equal(zeroReel.caption, 'Blockbuster "debut" alert!');
+  assert.equal(zeroReel.thumbnail, "https://scontent.cdninstagram.com/reel-thumb-1.jpg");
+  assert.equal(zeroReel.metricStatus, "partial");
+
+  // 2. HTTP 429 in OpenGraph step must propagate as retryable (never IG_POST_UNAVAILABLE)
+  await assert.rejects(
+    () =>
+      igEmbedMeta.fetchInstagramPublic({
+        postUrl: "https://instagram.com/reel/RateLimited99/",
+        inferredCategory: "Reel",
+      }),
+    (err) => err.code === "HTTP_429" && err.retryable === true
+  );
+
+  // 3. End-to-end import: 2 live embed-disabled Reels save as WorkEntries; 1 genuinely unavailable post fails to FailedImportItem
+  const service = createImportService({
+    Client,
+    Report,
+    WorkEntry,
+    ImportJob,
+    ImportJobItem,
+    FailedImportItem,
+    enqueueImportJob: async () => ({ id: "manual", driver: "mongodb_deferred" }),
+  });
+
+  const job = await service.submitImport({
+    clientId: String(client._id),
+    reportId: String(report._id),
+    sourceType: "bulk_paste",
+    rows: [
+      { rowIndex: 1, url: "https://www.instagram.com/reel/DfCw2v1kVug/" },
+      { rowIndex: 2, url: "https://www.instagram.com/reel/DfCXQXsiFp8/" },
+      { rowIndex: 3, url: "https://www.instagram.com/reel/DeletedReel999/" },
+    ],
+  });
+
+  const finished = await processImportJob(job.id, {
+    ...env.models,
+    metaApiService: igEmbedMeta,
+    delayMs: 0,
+    concurrency: 2,
+    maxRetries: 1,
+  });
+
+  assert.equal(finished.status, "completed_with_errors");
+  assert.equal(finished.successful, 2);
+  assert.equal(finished.failed, 1);
+
+  const savedEntries = await WorkEntry.find({ reportId: report._id });
+  assert.equal(savedEntries.length, 2, "Only successful links are saved as WorkEntry records");
+  const entryById = new Map(savedEntries.map((e) => [e.pagePostId, e]));
+  assert.equal(entryById.get("DfCw2v1kVug").likes, 0);
+  assert.equal(entryById.get("DfCw2v1kVug").views, null);
+  assert.equal(entryById.get("DfCXQXsiFp8").likes, 7);
+  assert.equal(entryById.get("DfCXQXsiFp8").comments, 1);
+
+  const failures = await FailedImportItem.find({ jobId: job._id });
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].errorCode, "IG_POST_UNAVAILABLE");
+  assert.equal(failures[0].retryable, false);
+});
+
+test("Instagram escaped display_url extraction, postUrl thumbnail proxy recovery, and preview pagination thumbnail sanitization work for Static Posts & Reels", async () => {
+  const { sanitizeThumbnailUrl } = await import("../src/services/metaApiService.js");
+  assert.equal(sanitizeThumbnailUrl("https:"), "");
+  assert.equal(
+    sanitizeThumbnailUrl("https:\\/\\/scontent.cdninstagram.com\\/v\\/cover.jpg?a=1\\u0026b=2"),
+    "https://scontent.cdninstagram.com/v/cover.jpg?a=1&b=2"
+  );
+
+  // 1. Escaped-slash display_url in /embed/captioned/ must extract full URL for both Reels and Static Posts
+  const escapedEmbedMeta = new MetaApiService({
+    publicHttpClient: {
+      async get(url) {
+        if (url.includes("/reel/EscapedReel1/embed/")) {
+          return {
+            status: 200,
+            data: `<html><script>const x = "{\\"display_url\\":\\"https:\\\\\\/\\\\\\/instagram.fbom12-1.fna.fbcdn.net\\\\\\/v\\\\\\/t51\\\\\\/reel_cover.jpg?stp=dst\\u0026_nc_cat=104\\",\\"like_count\\":12,\\"comment_count\\":1,\\"video_view_count\\":300}";</script></html>`,
+          };
+        }
+        if (url.includes("/p/EscapedStatic2/embed/")) {
+          return {
+            status: 200,
+            data: `<html><script>{"display_url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/static_cover.jpg?a=1\\u0026b=2","like_count":5,"comment_count":0}</script></html>`,
+          };
+        }
+        if (url.includes("/p/MissingThumb3/embed/")) {
+          return {
+            status: 200,
+            data: `<html><script>{"display_url":"https:","like_count":4,"comment_count":1}</script></html>`,
+          };
+        }
+        if (url.includes("/p/MissingThumb3/")) {
+          return {
+            status: 200,
+            data: `<html><meta property="og:image" content="https://scontent.cdninstagram.com/v/og_fallback.jpg?_nc_cat=1&amp;oh=abc" /></html>`,
+          };
+        }
+        return { status: 404, data: "" };
+      },
+    },
+  });
+
+  const reelRes = await escapedEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/reel/EscapedReel1/",
+    inferredCategory: "Reel",
+  });
+  assert.equal(
+    reelRes.thumbnail,
+    "https://instagram.fbom12-1.fna.fbcdn.net/v/t51/reel_cover.jpg?stp=dst&_nc_cat=104"
+  );
+
+  const staticRes = await escapedEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/p/EscapedStatic2/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(
+    staticRes.thumbnail,
+    "https://scontent.cdninstagram.com/v/static_cover.jpg?a=1&b=2"
+  );
+
+  // Truncated display_url ("https:") must be rejected so Step 2 og:image runs instead of saving "https:"
+  const fallbackRes = await escapedEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/p/MissingThumb3/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(
+    fallbackRes.thumbnail,
+    "https://scontent.cdninstagram.com/v/og_fallback.jpg?_nc_cat=1&oh=abc"
+  );
+
+  // 2. Preview API sanitizes legacy "https:" thumbnails while keeping valid URLs across pagination
+  const env = createTestEnvironment();
+  const client = await env.reportService.createClient({ name: "Thumb Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Thumb Preview Report",
+    status: "Published",
+  });
+
+  await env.models.WorkEntry.create({
+    clientId: new mongoose.Types.ObjectId(client.id),
+    reportId: new mongoose.Types.ObjectId(report.id),
+    postUrl: "https://www.instagram.com/p/EscapedStatic2/",
+    normalizedUrl: "https://instagram.com/p/EscapedStatic2",
+    platform: "Instagram",
+    category: "Static Post",
+    date: "2026-12-02",
+    thumbnail: "https://scontent.cdninstagram.com/v/static_cover.jpg?a=1&b=2",
+    status: "Published",
+  });
+  await env.models.WorkEntry.create({
+    clientId: new mongoose.Types.ObjectId(client.id),
+    reportId: new mongoose.Types.ObjectId(report.id),
+    postUrl: "https://www.instagram.com/reel/EscapedReel1/",
+    normalizedUrl: "https://instagram.com/reel/EscapedReel1",
+    platform: "Instagram",
+    category: "Reel",
+    date: "2026-12-01",
+    thumbnail: "https:",
+    status: "Published",
+  });
+
+  const page1 = await env.reportService.getPublicReportByToken(report.publicToken, {
+    page: 1,
+    limit: 1,
+  });
+  const page2 = await env.reportService.getPublicReportByToken(report.publicToken, {
+    page: 2,
+    limit: 1,
+  });
+  assert.equal(page1.entries[0].thumbnail, "https://scontent.cdninstagram.com/v/static_cover.jpg?a=1&b=2");
+  assert.equal(page2.entries[0].thumbnail, "");
+
+  // 3. /api/media/thumbnail?postUrl=... resolves cover images, caches lookups, handles missing covers & blocks unsafe hosts
+  let resolveCalls = 0;
+  const app = createApp({
+    reportService: env.reportService,
+    importService: createImportService({}),
+    mediaOptions: {
+      resolvePostThumbnail: async (postUrl) => {
+        resolveCalls += 1;
+        if (postUrl.includes("EscapedReel1")) {
+          return "https://scontent.cdninstagram.com/v/resolved_reel.jpg";
+        }
+        return "";
+      },
+      httpClient: {
+        async get(url) {
+          if (url.includes("resolved_reel.jpg")) {
+            return {
+              status: 200,
+              headers: { "content-type": "image/jpeg" },
+              data: Buffer.from("reel-jpeg-bytes"),
+            };
+          }
+          return { status: 404, headers: { "content-type": "text/html" }, data: Buffer.from("") };
+        },
+      },
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    const ok1 = await fetch(
+      `${baseUrl}/media/thumbnail?postUrl=${encodeURIComponent(
+        "https://www.instagram.com/reel/EscapedReel1/"
+      )}`
+    );
+    assert.equal(ok1.status, 200);
+    assert.equal(ok1.headers.get("content-type"), "image/jpeg");
+    assert.equal(await ok1.text(), "reel-jpeg-bytes");
+
+    const ok2 = await fetch(
+      `${baseUrl}/media/thumbnail?postUrl=${encodeURIComponent(
+        "https://www.instagram.com/reel/EscapedReel1/"
+      )}`
+    );
+    assert.equal(ok2.status, 200);
+    assert.equal(resolveCalls, 1, "Resolved post thumbnail URL should be cached");
+
+    const missing = await fetch(
+      `${baseUrl}/media/thumbnail?postUrl=${encodeURIComponent(
+        "https://www.instagram.com/reel/NoCoverAvailable/"
+      )}`
+    );
+    assert.equal(missing.status, 404);
+
+    const blocked = await fetch(
+      `${baseUrl}/media/thumbnail?postUrl=${encodeURIComponent("https://evil.example.com/post")}`
+    );
+    assert.equal(blocked.status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
