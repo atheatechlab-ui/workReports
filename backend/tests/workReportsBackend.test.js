@@ -249,6 +249,27 @@ function createMemoryModel(name, uniqueKeys = []) {
       applyUpdate(target, update);
       return Promise.resolve(wrapDoc(cloneVal(target)));
     },
+    async findOneAndUpdate(filter, update, options = {}) {
+      let matched = docs.filter((d) => matchesFilter(d, filter));
+      if (options.sort) {
+        const entries = Object.entries(options.sort);
+        matched = [...matched].sort((a, b) => {
+          for (const [field, dir] of entries) {
+            const av = a[field] instanceof Date ? a[field].getTime() : a[field];
+            const bv = b[field] instanceof Date ? b[field].getTime() : b[field];
+            if (av < bv) return dir >= 0 ? -1 : 1;
+            if (av > bv) return dir >= 0 ? 1 : -1;
+          }
+          return 0;
+        });
+      }
+      const target = matched[0];
+      if (!target) return null;
+      const returnAfter = options.returnDocument === "after" || options.new === true;
+      const before = returnAfter ? null : wrapDoc(cloneVal(target));
+      applyUpdate(target, update);
+      return returnAfter ? wrapDoc(cloneVal(target)) : before;
+    },
     async deleteMany(filter) {
       let removed = 0;
       for (let i = docs.length - 1; i >= 0; i -= 1) {
@@ -1786,4 +1807,177 @@ test("Sliding worker pool skips fresh reconcile, keeps concurrency bounded, pres
     if (prevVercel === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = prevVercel;
   }
+});
+
+test("standalone worker atomically claims queued jobs once, recovers interrupted jobs, handles failures, and stops gracefully", async () => {
+  const {
+    claimNextQueuedJob,
+    runWorkerPass,
+    createStandaloneWorker,
+  } = await import("../worker.js");
+
+  const env = createTestEnvironment();
+  const { ImportJob, ImportJobItem, Report, Client } = env.models;
+
+  const client = await Client.create({ name: "Worker Test Client", slug: "worker-test-client" });
+  const report = await Report.create({ clientId: client._id, title: "Worker Report" });
+
+  // Seed jobs: cancelled queued (ignored), older queued, newer queued, interrupted processing
+  await ImportJob.create({
+    clientId: client._id,
+    reportId: report._id,
+    sourceType: "bulk_paste",
+    status: "queued",
+    cancelRequested: true,
+    totalLinks: 1,
+    pending: 1,
+    createdAt: new Date("2026-12-01T00:00:00Z"),
+  });
+  const olderQueued = await ImportJob.create({
+    clientId: client._id,
+    reportId: report._id,
+    sourceType: "bulk_paste",
+    status: "queued",
+    cancelRequested: false,
+    totalLinks: 1,
+    pending: 1,
+    createdAt: new Date("2026-12-01T01:00:00Z"),
+  });
+  const interruptedJob = await ImportJob.create({
+    clientId: client._id,
+    reportId: report._id,
+    sourceType: "bulk_paste",
+    status: "processing",
+    cancelRequested: false,
+    totalLinks: 1,
+    pending: 1,
+    createdAt: new Date("2026-12-01T00:30:00Z"),
+  });
+
+  // Two concurrent workers race to claim a single eligible queued job: only one claim succeeds.
+  const [claimA, claimB] = await Promise.all([
+    claimNextQueuedJob(env.models),
+    claimNextQueuedJob(env.models),
+  ]);
+  const claims = [claimA, claimB].filter(Boolean);
+  assert.equal(claims.length, 1);
+  assert.equal(String(claims[0]._id), String(olderQueued._id));
+  assert.equal(claims[0].status, "processing");
+  assert.ok(claims[0].startedAt instanceof Date);
+
+  const newerQueued = await ImportJob.create({
+    clientId: client._id,
+    reportId: report._id,
+    sourceType: "bulk_paste",
+    status: "queued",
+    cancelRequested: false,
+    totalLinks: 1,
+    pending: 1,
+    createdAt: new Date("2026-12-01T02:00:00Z"),
+  });
+
+  // Reset olderQueued back to queued for full pass + recovery verification
+  await ImportJob.updateOne({ _id: olderQueued._id }, { $set: { status: "queued" } });
+
+  await ImportJobItem.create({
+    jobId: olderQueued._id,
+    clientId: client._id,
+    reportId: report._id,
+    rowIndex: 0,
+    originalUrl: "https://www.instagram.com/reel/WORKER1/",
+    normalizedUrl: "https://www.instagram.com/reel/WORKER1",
+    platform: "Instagram",
+    inferredCategory: "Reel",
+    state: "pending",
+  });
+
+  const errorLogs = [];
+  const infoLogs = [];
+  const processedCalls = [];
+  const testLogger = {
+    log: (...args) => infoLogs.push(args.join(" ")),
+    error: (...args) => errorLogs.push(args.join(" ")),
+  };
+
+  // Run pass with recovery enabled: interrupted + queued jobs processed; newerQueued fails cleanly without crashing loop
+  const countProcessed = await runWorkerPass({
+    models: env.models,
+    recover: true,
+    logger: testLogger,
+    processJob: async (jobId, opts) => {
+      processedCalls.push({ jobId: String(jobId), isRecovery: Boolean(opts.isRecovery) });
+      if (String(jobId) === String(newerQueued._id)) {
+        throw new Error("Simulated worker pipeline crash");
+      }
+      if (String(jobId) === String(olderQueued._id)) {
+        return processImportJob(jobId, {
+          ...env.models,
+          metaApiService: {
+            async fetchPostMetrics() {
+              return {
+                platform: "instagram",
+                postType: "reel",
+                postId: "WORKER1",
+                pageName: "Test Creator",
+                title: "Worker reel",
+                publishedAt: "2026-12-01T10:00:00Z",
+                likes: 42,
+                comments: 3,
+                views: 500,
+                metricsStatus: "success",
+              };
+            },
+          },
+          delayMs: 0,
+          concurrency: 2,
+          shouldStop: opts.shouldStop,
+          isRecovery: opts.isRecovery,
+        });
+      }
+      await ImportJob.updateOne({ _id: jobId }, { $set: { status: "completed", pending: 0 } });
+      return null;
+    },
+  });
+
+  assert.equal(countProcessed, 3);
+  assert.deepEqual(processedCalls, [
+    { jobId: String(interruptedJob._id), isRecovery: true },
+    { jobId: String(olderQueued._id), isRecovery: false },
+    { jobId: String(newerQueued._id), isRecovery: false },
+  ]);
+
+  const finishedOlder = await ImportJob.findById(olderQueued._id);
+  const failedNewer = await ImportJob.findById(newerQueued._id);
+  const entries = await env.models.WorkEntry.find({ reportId: report._id });
+  assert.equal(finishedOlder.status, "completed");
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].likes, 42);
+  assert.equal(failedNewer.status, "failed");
+  assert.match(failedNewer.error, /Simulated worker pipeline crash/);
+  assert.ok(errorLogs.some((line) => line.includes("Simulated worker pipeline crash")));
+
+  // Verify standalone worker lifecycle: connect -> poll -> graceful SIGTERM stop -> disconnect
+  let connected = 0;
+  let disconnected = 0;
+  const worker = createStandaloneWorker({
+    connect: async () => {
+      connected += 1;
+    },
+    disconnect: async () => {
+      disconnected += 1;
+    },
+    models: env.models,
+    pollIntervalMs: 100,
+    logger: testLogger,
+    processJob: async () => null,
+  });
+
+  const startPromise = worker.start();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await worker.stop("SIGTERM");
+  await startPromise;
+
+  assert.equal(connected, 1);
+  assert.equal(disconnected, 1);
+  assert.equal(worker.isStopping(), true);
 });
