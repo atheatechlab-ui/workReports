@@ -63,19 +63,27 @@ export async function reconcilePendingItemsWithWorkEntries(job, models) {
 
   const existingNormalized = new Set();
   const urls = pendingItems.map((p) => p.normalizedUrl);
-
+  const urlChunks = [];
   for (let i = 0; i < urls.length; i += CHUNK_SIZE) {
-    const chunk = urls.slice(i, i + CHUNK_SIZE);
-    const existing = await models.WorkEntry.find({
-      reportId: job.reportId,
-      normalizedUrl: { $in: chunk },
-    })
-      .select("normalizedUrl")
-      .lean();
-    for (const doc of existing) {
-      existingNormalized.add(doc.normalizedUrl);
-    }
+    urlChunks.push(urls.slice(i, i + CHUNK_SIZE));
   }
+
+  await runWithConcurrency(
+    urlChunks,
+    4,
+    async (chunk) => {
+      const existing = await models.WorkEntry.find({
+        reportId: job.reportId,
+        normalizedUrl: { $in: chunk },
+      })
+        .select("normalizedUrl")
+        .lean();
+      for (const doc of existing) {
+        existingNormalized.add(doc.normalizedUrl);
+      }
+    },
+    0
+  );
 
   const alreadySavedIds = pendingItems
     .filter((p) => existingNormalized.has(p.normalizedUrl))
@@ -95,8 +103,8 @@ export async function reconcilePendingItemsWithWorkEntries(job, models) {
 }
 
 /**
- * Processes a MongoDB-persisted ImportJob asynchronously in controlled batches.
- * Saves successful WorkEntry rows via bulkWrite and persists per-item failures.
+ * Processes a MongoDB-persisted ImportJob asynchronously using a bounded sliding worker pool
+ * and incremental chunked DB flushes without batch-wide waiting barriers.
  */
 export async function processImportJob(jobId, options = {}) {
   const models = {
@@ -108,11 +116,30 @@ export async function processImportJob(jobId, options = {}) {
 
   const metaService = options.metaApiService || defaultMetaService;
   const batchSize = options.batchSize ?? env.imports.batchSize;
-  const concurrency = options.concurrency ?? env.imports.workerConcurrency;
+  const concurrency = Math.max(
+    1,
+    Math.min(25, options.concurrency ?? env.imports.workerConcurrency)
+  );
   const delayMs = options.delayMs ?? env.imports.metaRequestDelayMs;
   const maxRetries = options.maxRetries ?? env.imports.maxRetries;
   const baseBackoffMs = options.baseBackoffMs ?? 500;
+  const flushThreshold = Math.max(10, options.flushSize ?? batchSize);
   const shouldStop = options.shouldStop || (() => false);
+
+  const jobStartedMs = performance.now();
+  const perfStats = {
+    reconcileMs: 0,
+    fetchTotalMs: 0,
+    backoffMs: 0,
+    retries: 0,
+    dbWriteMs: 0,
+    flushes: 0,
+    processedItems: 0,
+    graphCalls: 0,
+    graphShortCircuits: 0,
+    publicFallbacks: 0,
+    mediaCacheHits: 0,
+  };
 
   const job = await models.ImportJob.findById(jobId);
   if (!job) {
@@ -124,8 +151,19 @@ export async function processImportJob(jobId, options = {}) {
     return models.ImportJob.findById(jobId);
   }
 
-  // Reconcile any items already written before an unexpected shutdown
-  await reconcilePendingItemsWithWorkEntries(job, models);
+  // Only run WorkEntry reconciliation when recovering an already-started/interrupted job.
+  // Fresh jobs were just deduplicated against WorkEntry by submitImport.
+  const needsReconcile = Boolean(options.isRecovery || job.startedAt);
+  if (needsReconcile) {
+    const tRec = performance.now();
+    await reconcilePendingItemsWithWorkEntries(job, models);
+    perfStats.reconcileMs = Math.round(performance.now() - tRec);
+  }
+
+  const jobDefaults = job.defaults || {};
+  let hasFailedItemsInJob =
+    Boolean(options.isRecovery) ||
+    (job.failed || 0) > (job.upfrontFailed || 0);
 
   await models.ImportJob.updateOne(
     { _id: job._id },
@@ -139,129 +177,80 @@ export async function processImportJob(jobId, options = {}) {
     }
   );
 
-  // Process pending items in bounded batches until exhausted, cancelled, or shutting down
-  while (true) {
-    if (shouldStop()) {
-      // Leave remaining pending items untouched in MongoDB so next startup resumes cleanly
-      await syncJobCounters(job._id, models);
-      return models.ImportJob.findById(job._id);
+  // Bounded sliding worker pool state
+  const claimedIds = new Set();
+  let activeOrBufferedCount = 0;
+  const pendingQueue = [];
+  const completedBuffer = [];
+  let refillPromise = null;
+  let flushChain = Promise.resolve();
+  let dbExhausted = false;
+  let cancelDetected = false;
+  let lastCancelCheckAt = 0;
+
+  async function checkCancelRequested(force = false) {
+    if (cancelDetected) return true;
+    const now = Date.now();
+    if (!force && now - lastCancelCheckAt < 1500) {
+      return false;
     }
-
-    const latestJob = await models.ImportJob.findById(job._id).lean();
-    if (!latestJob) break;
-
-    if (latestJob.cancelRequested) {
-      await cancelRemainingPendingItems(latestJob, models);
-      return models.ImportJob.findById(job._id);
-    }
-
-    const pendingBatch = await models.ImportJobItem.find({
-      jobId: job._id,
-      state: "pending",
-    })
-      .sort({ rowIndex: 1 })
-      .limit(batchSize)
+    lastCancelCheckAt = now;
+    const latest = await models.ImportJob.findById(job._id)
+      .select("cancelRequested")
       .lean();
-
-    if (pendingBatch.length === 0) {
-      break;
+    if (!latest || latest.cancelRequested) {
+      cancelDetected = true;
+      return true;
     }
+    return false;
+  }
 
-    const batchResults = await runWithConcurrency(
-      pendingBatch,
-      concurrency,
-      async (item) => {
-        let attempt = Number(item.attempts || 0);
-        let lastErr = null;
+  async function flushResults(batchResults) {
+    if (batchResults.length === 0) return;
+    const tDb = performance.now();
 
-        for (let tryIdx = 1; tryIdx <= maxRetries; tryIdx += 1) {
-          attempt += 1;
-          try {
-            const fetched = await metaService.fetchPostMetrics({
-              normalizedUrl: item.normalizedUrl,
-              platform: item.platform,
-              inferredCategory: item.overrides?.category || item.inferredCategory,
-              pageName: item.overrides?.page || "",
-              pagePostId: "",
-            });
-
-            return {
-              outcome: "succeeded",
-              item,
-              attempts: attempt,
-              fetched,
-            };
-          } catch (err) {
-            const classified = classifyAxiosOrMetaError(err);
-            lastErr = classified;
-
-            if (!classified.retryable || tryIdx >= maxRetries || shouldStop()) {
-              return {
-                outcome: "failed",
-                item,
-                attempts: attempt,
-                errorCode: classified.code,
-                errorMessage: classified.message,
-                retryable: Boolean(classified.retryable),
-              };
-            }
-
-            if (baseBackoffMs > 0) {
-              await sleep(computeBackoffMs(tryIdx, baseBackoffMs));
-            }
-          }
-        }
-
-        return {
-          outcome: "failed",
-          item,
-          attempts: attempt,
-          errorCode: lastErr?.code || "UNKNOWN_ERROR",
-          errorMessage: lastErr?.message || "Import item failed",
-          retryable: Boolean(lastErr?.retryable),
-        };
-      },
-      delayMs
-    );
-
-    const succeededResults = batchResults.filter((r) => r.outcome === "succeeded");
-    const failedResults = batchResults.filter((r) => r.outcome === "failed");
+    const succeededResults = [];
+    const failedResults = [];
+    for (const r of batchResults) {
+      if (r.outcome === "succeeded") succeededResults.push(r);
+      else failedResults.push(r);
+    }
 
     if (succeededResults.length > 0) {
       const workOps = succeededResults.map(({ item, fetched }) => {
         const resolvedDate = resolveDateString(
           item.overrides?.date,
-          latestJob.defaults?.date
+          jobDefaults.date
         );
         const resolvedCategory = normalizeCategory(
           item.overrides?.category || fetched.category || item.inferredCategory,
-          latestJob.defaults?.category
+          jobDefaults.category
         );
         const resolvedStatus = normalizeStatus(
           item.overrides?.status,
-          latestJob.defaults?.status
+          jobDefaults.status
         );
         const resolvedMember =
-          item.overrides?.member ||
-          latestJob.defaults?.member ||
-          "Account Team";
+          item.overrides?.member || jobDefaults.member || "Account Team";
 
         return {
           updateOne: {
             filter: {
-              reportId: latestJob.reportId,
+              reportId: job.reportId,
               normalizedUrl: item.normalizedUrl,
             },
             update: {
               $setOnInsert: {
-                clientId: latestJob.clientId,
-                reportId: latestJob.reportId,
-                importJobId: latestJob._id,
+                clientId: job.clientId,
+                reportId: job.reportId,
+                importJobId: job._id,
                 postUrl: item.originalUrl,
                 normalizedUrl: item.normalizedUrl,
                 platform: item.platform,
                 deliverable:
-                  item.overrides?.deliverable || fetched.deliverable || item.originalUrl,
+                  item.overrides?.deliverable ||
+                  fetched.deliverable ||
+                  item.originalUrl,
                 caption: fetched.caption || "",
                 thumbnail: fetched.thumbnail || "",
                 date: resolvedDate,
@@ -271,7 +260,8 @@ export async function processImportJob(jobId, options = {}) {
                 page: item.overrides?.page || fetched.page || "",
                 views: typeof fetched.views === "number" ? fetched.views : null,
                 likes: typeof fetched.likes === "number" ? fetched.likes : null,
-                shares: typeof fetched.shares === "number" ? fetched.shares : null,
+                shares:
+                  typeof fetched.shares === "number" ? fetched.shares : null,
                 comments:
                   typeof fetched.comments === "number" ? fetched.comments : null,
                 status: resolvedStatus,
@@ -327,10 +317,11 @@ export async function processImportJob(jobId, options = {}) {
       await models.ImportJobItem.bulkWrite(itemOps, { ordered: false });
     }
 
-    if (succeededResults.length > 0) {
+    // Only update FailedImportItem resolution when prior failures exist in this job
+    if (succeededResults.length > 0 && hasFailedItemsInJob) {
       await models.FailedImportItem.updateMany(
         {
-          jobId: latestJob._id,
+          jobId: job._id,
           jobItemId: { $in: succeededResults.map((r) => r.item._id) },
         },
         { $set: { resolved: true } }
@@ -338,16 +329,17 @@ export async function processImportJob(jobId, options = {}) {
     }
 
     if (failedResults.length > 0) {
+      hasFailedItemsInJob = true;
       const failOps = failedResults.map((res) => ({
         updateOne: {
           filter: {
-            jobId: latestJob._id,
+            jobId: job._id,
             jobItemId: res.item._id,
           },
           update: {
             $set: {
-              clientId: latestJob.clientId,
-              reportId: latestJob.reportId,
+              clientId: job.clientId,
+              reportId: job.reportId,
               rowIndex: res.item.rowIndex,
               originalUrl: res.item.originalUrl,
               normalizedUrl: res.item.normalizedUrl,
@@ -364,10 +356,224 @@ export async function processImportJob(jobId, options = {}) {
       await models.FailedImportItem.bulkWrite(failOps, { ordered: false });
     }
 
-    await syncJobCounters(latestJob._id, models);
+    // Atomic incremental counter update instead of scanning all ImportJobItems on every flush
+    const succDelta = succeededResults.length;
+    const failDelta = failedResults.length;
+    const totalDelta = succDelta + failDelta;
+    if (totalDelta > 0) {
+      await models.ImportJob.findByIdAndUpdate(
+        job._id,
+        {
+          $inc: {
+            successful: succDelta,
+            failed: failDelta,
+            processed: totalDelta,
+            pending: -totalDelta,
+          },
+        },
+        { returnDocument: "after" }
+      );
+    }
+
+    activeOrBufferedCount = Math.max(0, activeOrBufferedCount - batchResults.length);
+
+    perfStats.flushes += 1;
+    perfStats.processedItems += totalDelta;
+    perfStats.dbWriteMs += Math.round(performance.now() - tDb);
   }
 
-  return syncJobCounters(job._id, models, { finalize: true });
+  function scheduleFlush(force = false) {
+    if (completedBuffer.length === 0) return flushChain;
+    if (!force && completedBuffer.length < flushThreshold) return flushChain;
+    const snapshot = completedBuffer.splice(0, completedBuffer.length);
+    flushChain = flushChain.then(() => flushResults(snapshot));
+    return flushChain;
+  }
+
+  async function refillPendingQueue() {
+    if (refillPromise) return refillPromise;
+    refillPromise = (async () => {
+      if (await checkCancelRequested()) {
+        return;
+      }
+
+      const fetchLimit = batchSize + activeOrBufferedCount;
+      const docs = await models.ImportJobItem.find({
+        jobId: job._id,
+        state: "pending",
+      })
+        .sort({ rowIndex: 1 })
+        .limit(fetchLimit)
+        .lean();
+
+      let added = 0;
+      for (const doc of docs) {
+        const idStr = String(doc._id);
+        if (!claimedIds.has(idStr)) {
+          claimedIds.add(idStr);
+          activeOrBufferedCount += 1;
+          pendingQueue.push(doc);
+          added += 1;
+        }
+      }
+      dbExhausted = added === 0;
+    })().finally(() => {
+      refillPromise = null;
+    });
+
+    return refillPromise;
+  }
+
+  async function claimNextItem(checkStop = false) {
+    while (true) {
+      if (cancelDetected || (checkStop && shouldStop())) return null;
+      if (pendingQueue.length > 0) {
+        if (pendingQueue.length <= concurrency && !dbExhausted) {
+          // Prefetch next chunk in background while workers keep processing
+          void refillPendingQueue();
+        }
+        return pendingQueue.shift();
+      }
+      if (dbExhausted || shouldStop()) {
+        return null;
+      }
+      await refillPendingQueue();
+      if (pendingQueue.length === 0 && dbExhausted) {
+        return null;
+      }
+    }
+  }
+
+  async function processSingleItem(item) {
+    let attempt = Number(item.attempts || 0);
+    let lastErr = null;
+
+    for (let tryIdx = 1; tryIdx <= maxRetries; tryIdx += 1) {
+      attempt += 1;
+      const tFetch = performance.now();
+      try {
+        const fetched = await metaService.fetchPostMetrics({
+          normalizedUrl: item.normalizedUrl,
+          platform: item.platform,
+          inferredCategory: item.overrides?.category || item.inferredCategory,
+          pageName: item.overrides?.page || "",
+          pagePostId: "",
+          stats: perfStats,
+        });
+        perfStats.fetchTotalMs += performance.now() - tFetch;
+
+        return {
+          outcome: "succeeded",
+          item,
+          attempts: attempt,
+          fetched,
+        };
+      } catch (err) {
+        perfStats.fetchTotalMs += performance.now() - tFetch;
+        const classified = classifyAxiosOrMetaError(err);
+        lastErr = classified;
+
+        if (!classified.retryable || tryIdx >= maxRetries || shouldStop()) {
+          return {
+            outcome: "failed",
+            item,
+            attempts: attempt,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+            retryable: Boolean(classified.retryable),
+          };
+        }
+
+        perfStats.retries += 1;
+        if (baseBackoffMs > 0) {
+          const waitMs = computeBackoffMs(tryIdx, baseBackoffMs);
+          perfStats.backoffMs += waitMs;
+          await sleep(waitMs);
+        }
+      }
+    }
+
+    return {
+      outcome: "failed",
+      item,
+      attempts: attempt,
+      errorCode: lastErr?.code || "UNKNOWN_ERROR",
+      errorMessage: lastErr?.message || "Import item failed",
+      retryable: Boolean(lastErr?.retryable),
+    };
+  }
+
+  // Drain loop (handles edge case where items completed flushing during final pass)
+  while (true) {
+    if (shouldStop()) break;
+    if (await checkCancelRequested(true)) break;
+
+    dbExhausted = false;
+    await refillPendingQueue();
+    if (pendingQueue.length === 0) break;
+
+    const workerCount = Math.min(
+      concurrency,
+      Math.max(1, pendingQueue.length || 1)
+    );
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        let claimedAnyInWorker = false;
+        while (true) {
+          const item = await claimNextItem(claimedAnyInWorker);
+          if (!item) break;
+          claimedAnyInWorker = true;
+
+          const result = await processSingleItem(item);
+          completedBuffer.push(result);
+          if (completedBuffer.length >= flushThreshold) {
+            await scheduleFlush(true);
+          }
+          if (delayMs > 0 && !shouldStop() && !cancelDetected) {
+            await sleep(delayMs);
+          }
+        }
+      })
+    );
+
+    await scheduleFlush(true);
+    await flushChain;
+
+    if (shouldStop() || (await checkCancelRequested(true))) break;
+  }
+
+  await scheduleFlush(true);
+  await flushChain;
+
+  const elapsedMs = Math.max(1, Math.round(performance.now() - jobStartedMs));
+  const itemsPerSec = Number(
+    ((perfStats.processedItems * 1000) / elapsedMs).toFixed(2)
+  );
+
+  if (shouldStop()) {
+    const paused = await syncJobCounters(job._id, models, { finalize: false });
+    console.log(
+      `[ImportJob] job=${job._id} status=paused processed=${perfStats.processedItems} elapsedMs=${elapsedMs} itemsPerSec=${itemsPerSec} reconcileMs=${perfStats.reconcileMs} dbWriteMs=${perfStats.dbWriteMs} retries=${perfStats.retries} shortCircuits=${perfStats.graphShortCircuits} cacheHits=${perfStats.mediaCacheHits}`
+    );
+    return paused;
+  }
+
+  if (cancelDetected) {
+    const cancelledJob = await cancelRemainingPendingItems(job, models);
+    console.log(
+      `[ImportJob] job=${job._id} status=cancelled processed=${perfStats.processedItems} elapsedMs=${elapsedMs}`
+    );
+    return cancelledJob;
+  }
+
+  const finalized = await syncJobCounters(job._id, models, { finalize: true });
+  if (perfStats.processedItems >= 10 || elapsedMs >= 1000) {
+    console.log(
+      `[ImportJob] job=${job._id} status=${finalized?.status} processed=${perfStats.processedItems}/${job.total} elapsedMs=${elapsedMs} itemsPerSec=${itemsPerSec} reconcileMs=${perfStats.reconcileMs} dbWriteMs=${perfStats.dbWriteMs} flushes=${perfStats.flushes} retries=${perfStats.retries} backoffMs=${perfStats.backoffMs} graphCalls=${perfStats.graphCalls} shortCircuits=${perfStats.graphShortCircuits} publicFallbacks=${perfStats.publicFallbacks} cacheHits=${perfStats.mediaCacheHits}`
+    );
+  }
+  return finalized;
 }
 
 async function cancelRemainingPendingItems(job, models) {
@@ -437,6 +643,6 @@ export async function syncJobCounters(
   return models.ImportJob.findByIdAndUpdate(
     jobId,
     { $set: updateFields },
-    { new: true }
+    { returnDocument: "after" }
   );
 }

@@ -13,6 +13,22 @@ export default app;
 let serverInstance = null;
 let isShuttingDown = false;
 
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[WorkReports API] Received ${signal}, shutting down cleanly...`);
+  try {
+    await stopImportWorker();
+    if (serverInstance) {
+      await new Promise((resolve) => serverInstance.close(resolve));
+      serverInstance = null;
+    }
+    await disconnectDB();
+  } catch (err) {
+    console.warn(`[WorkReports API] Shutdown warning: ${err.message}`);
+  }
+}
+
 export function startServer() {
   if (serverInstance) return serverInstance;
 
@@ -34,10 +50,21 @@ export function startServer() {
       console.warn(`[WorkReports API] Initial MongoDB connection warning: ${err.message}`);
     });
 
-  // Keep your existing shutdown handlers here.
+  process.once("SIGINT", () => {
+    gracefulShutdown("SIGINT").finally(() => process.exit(0));
+  });
+  process.once("SIGTERM", () => {
+    gracefulShutdown("SIGTERM").finally(() => process.exit(0));
+  });
+
   return serverInstance;
 }
 
-if (process.env.NODE_ENV !== "production") {
+const isServerless = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+const isTestEnv = process.env.NODE_ENV === "test";
+
+if (!isServerless && !isTestEnv) {
   startServer();
 }

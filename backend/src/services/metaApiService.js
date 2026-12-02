@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import axios from "axios";
 import { env } from "../config/env.js";
 import { extractInstagramShortcode } from "../utils/urlNormalizer.js";
@@ -5,6 +6,36 @@ import { computeMetaUsageCooldownMs, sleep } from "../utils/rateLimiter.js";
 
 const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 32, 613]);
 const PERMANENT_META_CODES = new Set([10, 100, 190, 200, 299, 803]);
+const NON_RETRYABLE_TOKEN_AUTH_CODES = new Set([
+  "META_TOKEN_EXPIRED",
+  "META_PAGE_ROLE_OR_2FA_REQUIRED",
+  "META_OAUTH_ERROR",
+  "META_PERMANENT_10",
+  "META_PERMANENT_200",
+]);
+
+function hashTokenKey(token = "") {
+  if (!token) return "anon";
+  return createHash("sha256").update(String(token)).digest("hex").slice(0, 16);
+}
+
+export function isNonRetryableTokenAuthError(classified) {
+  return Boolean(
+    classified &&
+      !classified.retryable &&
+      NON_RETRYABLE_TOKEN_AUTH_CODES.has(classified.code)
+  );
+}
+
+function setBoundedCache(map, key, value, maxEntries = 20) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
 
 export class MetaFetchError extends Error {
   constructor(
@@ -271,6 +302,9 @@ export function extractFacebookTarget(postUrl = "") {
 export class MetaApiService {
   constructor(options = {}) {
     this.apiVersion = options.apiVersion || env.meta.apiVersion || "v19.0";
+    this.authFailCacheTtlMs = options.authFailCacheTtlMs ?? 5 * 60 * 1000;
+    this.mediaCacheTtlMs = options.mediaCacheTtlMs ?? 2 * 60 * 1000;
+    this.pagesCacheTtlMs = options.pagesCacheTtlMs ?? 10 * 60 * 1000;
     this.http =
       options.httpClient ||
       axios.create({
@@ -284,10 +318,48 @@ export class MetaApiService {
         timeout: 10000,
         maxRedirects: 5,
       });
-    this.cachedIgAccountIds = null;
-    this.cachedIgAccountTime = 0;
-    this.cachedManagedPages = null;
-    this.cachedManagedPagesTime = 0;
+    this.managedPagesCache = new Map();
+    this.pendingManagedPages = new Map();
+    this.igAccountIdsCache = new Map();
+    this.authFailureCache = new Map();
+    this.igMediaIndexCache = new Map();
+    this.pendingIgMediaFetches = new Map();
+    this.fbFeedIndexCache = new Map();
+    this.pendingFbFeedFetches = new Map();
+  }
+
+  clearCaches() {
+    this.managedPagesCache.clear();
+    this.pendingManagedPages.clear();
+    this.igAccountIdsCache.clear();
+    this.authFailureCache.clear();
+    this.igMediaIndexCache.clear();
+    this.pendingIgMediaFetches.clear();
+    this.fbFeedIndexCache.clear();
+    this.pendingFbFeedFetches.clear();
+  }
+
+  getCachedAuthFailure(cacheKey) {
+    const entry = this.authFailureCache.get(cacheKey);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.authFailureCache.delete(cacheKey);
+      return null;
+    }
+    return entry.error;
+  }
+
+  cacheAuthFailure(cacheKey, classifiedError) {
+    if (!classifiedError || classifiedError.retryable) return;
+    setBoundedCache(
+      this.authFailureCache,
+      cacheKey,
+      {
+        error: classifiedError,
+        expiresAt: Date.now() + this.authFailCacheTtlMs,
+      },
+      20
+    );
   }
 
   getAccessToken() {
@@ -305,52 +377,84 @@ export class MetaApiService {
     }
   }
 
-  async getManagedFacebookPages(token) {
+  async getManagedFacebookPages(token, stats = null) {
     if (!token) return [];
-    if (
-      this.cachedManagedPages &&
-      Date.now() - this.cachedManagedPagesTime < 10 * 60 * 1000
-    ) {
-      return this.cachedManagedPages;
+    const tokenKey = hashTokenKey(token);
+    const cachedAuth = this.getCachedAuthFailure(`auth:${tokenKey}`);
+    if (cachedAuth) {
+      throw cachedAuth;
     }
 
-    const response = await this.http.get("/me/accounts", {
-      params: {
-        fields: "id,name,username,access_token,instagram_business_account{id,username,name}",
-        access_token: token,
-      },
-    });
-    await this.checkRateLimitHeaders(response.headers);
+    const cached = this.managedPagesCache.get(tokenKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.pages;
+    }
 
-    const pages = response.data?.data || [];
-    this.cachedManagedPages = pages;
-    this.cachedManagedPagesTime = Date.now();
-    return pages;
+    if (this.pendingManagedPages.has(tokenKey)) {
+      return this.pendingManagedPages.get(tokenKey);
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        if (stats) stats.graphCalls += 1;
+        const response = await this.http.get("/me/accounts", {
+          params: {
+            fields:
+              "id,name,username,access_token,instagram_business_account{id,username,name}",
+            access_token: token,
+          },
+        });
+        await this.checkRateLimitHeaders(response.headers);
+
+        const pages = response.data?.data || [];
+        setBoundedCache(
+          this.managedPagesCache,
+          tokenKey,
+          { pages, expiresAt: Date.now() + this.pagesCacheTtlMs },
+          20
+        );
+        return pages;
+      } catch (err) {
+        const classified = classifyAxiosOrMetaError(err);
+        if (isNonRetryableTokenAuthError(classified)) {
+          this.cacheAuthFailure(`auth:${tokenKey}`, classified);
+        }
+        throw classified;
+      } finally {
+        this.pendingManagedPages.delete(tokenKey);
+      }
+    })();
+
+    this.pendingManagedPages.set(tokenKey, fetchPromise);
+    return fetchPromise;
   }
 
-  async getAuthorizedInstagramAccountIds() {
+  async getAuthorizedInstagramAccountIds(tokenOverride = null, stats = null) {
     if (env.meta.instagramAccountId) {
       return [env.meta.instagramAccountId];
     }
 
-    const token = this.getAccessToken();
+    const token = tokenOverride || this.getAccessToken();
     if (!token) return [];
 
-    if (
-      this.cachedIgAccountIds &&
-      Date.now() - this.cachedIgAccountTime < 10 * 60 * 1000
-    ) {
-      return this.cachedIgAccountIds;
+    const tokenKey = hashTokenKey(token);
+    const cached = this.igAccountIdsCache.get(tokenKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.ids;
     }
 
     try {
-      const pages = await this.getManagedFacebookPages(token);
+      const pages = await this.getManagedFacebookPages(token, stats);
       const ids = pages
         .map((item) => item.instagram_business_account?.id)
         .filter(Boolean);
 
-      this.cachedIgAccountIds = ids;
-      this.cachedIgAccountTime = Date.now();
+      setBoundedCache(
+        this.igAccountIdsCache,
+        tokenKey,
+        { ids, expiresAt: Date.now() + this.pagesCacheTtlMs },
+        20
+      );
       return ids;
     } catch (err) {
       throw classifyAxiosOrMetaError(err);
@@ -359,7 +463,7 @@ export class MetaApiService {
 
   /**
    * Primary entry point matching Workforce's hybrid approach:
-   * 1. Try Official Meta Graph API when credentials are configured.
+   * 1. Try Official Meta Graph API when credentials are configured and not short-circuited.
    * 2. If Graph API rejects due to Page role/2FA, unlinked account, or third-party public post,
    *    fall back to live public SSR extraction (never fabricating missing metrics).
    * 3. Transient rate-limit/network errors are rethrown for worker backoff retries.
@@ -370,6 +474,7 @@ export class MetaApiService {
     inferredCategory,
     pageName,
     pagePostId,
+    stats = null,
   }) {
     if (env.meta.mockMode) {
       return this.buildMockResponse({
@@ -382,39 +487,63 @@ export class MetaApiService {
     }
 
     const token = this.getAccessToken();
+    const tokenKey = token ? hashTokenKey(token) : "";
     let graphError = null;
 
     if (token) {
-      try {
-        if (platform === "Instagram") {
-          return await this.fetchInstagramGraphMetrics({
-            normalizedUrl,
-            inferredCategory,
-            pageName,
-            pagePostId,
-            token,
-          });
+      const cachedTokenErr = this.getCachedAuthFailure(`auth:${tokenKey}`);
+      const cachedPlatformErr =
+        platform === "Instagram"
+          ? this.getCachedAuthFailure(`ig:${tokenKey}`)
+          : null;
+      const shortCircuitErr = cachedTokenErr || cachedPlatformErr;
+
+      if (shortCircuitErr) {
+        if (stats) stats.graphShortCircuits += 1;
+        graphError = shortCircuitErr;
+      } else {
+        try {
+          if (platform === "Instagram") {
+            return await this.fetchInstagramGraphMetrics({
+              normalizedUrl,
+              inferredCategory,
+              pageName,
+              pagePostId,
+              token,
+              stats,
+            });
+          }
+          if (platform === "Facebook") {
+            return await this.fetchFacebookGraphMetrics({
+              normalizedUrl,
+              inferredCategory,
+              pageName,
+              pagePostId,
+              token,
+              stats,
+            });
+          }
+        } catch (err) {
+          const classified = classifyAxiosOrMetaError(err);
+          if (classified.retryable) {
+            throw classified;
+          }
+          if (isNonRetryableTokenAuthError(classified)) {
+            this.cacheAuthFailure(`auth:${tokenKey}`, classified);
+          } else if (
+            platform === "Instagram" &&
+            classified.code === "IG_ACCOUNT_NOT_LINKED"
+          ) {
+            this.cacheAuthFailure(`ig:${tokenKey}`, classified);
+          }
+          graphError = classified;
         }
-        if (platform === "Facebook") {
-          return await this.fetchFacebookGraphMetrics({
-            normalizedUrl,
-            inferredCategory,
-            pageName,
-            pagePostId,
-            token,
-          });
-        }
-      } catch (err) {
-        const classified = classifyAxiosOrMetaError(err);
-        if (classified.retryable) {
-          throw classified;
-        }
-        graphError = classified;
       }
     }
 
     // Fallback to public extraction matching Workforce's metaApiService
     if (platform === "Facebook") {
+      if (stats) stats.publicFallbacks += 1;
       return this.fetchFacebookPublic({
         postUrl: normalizedUrl,
         inferredCategory,
@@ -425,6 +554,7 @@ export class MetaApiService {
     }
 
     if (platform === "Instagram") {
+      if (stats) stats.publicFallbacks += 1;
       return this.fetchInstagramPublic({
         postUrl: normalizedUrl,
         inferredCategory,
@@ -440,37 +570,27 @@ export class MetaApiService {
     });
   }
 
-  async fetchInstagramGraphMetrics({
-    normalizedUrl,
-    inferredCategory,
-    pageName,
-    pagePostId,
-    token,
-  }) {
-    const shortcode = extractInstagramShortcode(normalizedUrl) || pagePostId;
-    if (!shortcode) {
-      throw new MetaFetchError("Could not extract Instagram shortcode from URL.", {
-        code: "INVALID_INSTAGRAM_URL",
-        retryable: false,
-      });
+  async getInstagramAccountMediaIndex(accountId, token, stats = null) {
+    const cacheKey = `${hashTokenKey(token)}:${accountId}`;
+    const cached = this.igMediaIndexCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      if (stats) stats.mediaCacheHits += 1;
+      return cached;
     }
 
-    const accountIds = await this.getAuthorizedInstagramAccountIds();
-    if (accountIds.length === 0) {
-      throw new MetaFetchError(
-        "No authorized Instagram Business Account linked to token.",
-        { code: "IG_ACCOUNT_NOT_LINKED", retryable: false }
-      );
+    if (this.pendingIgMediaFetches.has(cacheKey)) {
+      return this.pendingIgMediaFetches.get(cacheKey);
     }
 
-    for (const accountId of accountIds) {
-      let found = null;
-      let afterCursor = null;
+    const fetchPromise = (async () => {
+      try {
+        const items = [];
+        const byShortcode = new Map();
+        let afterCursor = null;
 
-      for (let pageIdx = 0; pageIdx < 5; pageIdx += 1) {
-        let response;
-        try {
-          response = await this.http.get(`/${accountId}/media`, {
+        for (let pageIdx = 0; pageIdx < 5; pageIdx += 1) {
+          if (stats) stats.graphCalls += 1;
+          const response = await this.http.get(`/${accountId}/media`, {
             params: {
               fields:
                 "id,caption,media_type,media_product_type,permalink,shortcode,timestamp,like_count,comments_count,username,thumbnail_url,media_url,children{media_url,thumbnail_url}",
@@ -480,22 +600,74 @@ export class MetaApiService {
             },
           });
           await this.checkRateLimitHeaders(response.headers);
-        } catch (err) {
-          throw classifyAxiosOrMetaError(err);
+
+          const pageItems = response.data?.data || [];
+          for (const m of pageItems) {
+            items.push(m);
+            if (m.shortcode) {
+              byShortcode.set(String(m.shortcode), m);
+            }
+          }
+
+          afterCursor = response.data?.paging?.cursors?.after || null;
+          if (!afterCursor || !response.data?.paging?.next) break;
         }
 
-        const items = response.data?.data || [];
-        found = items.find(
-          (m) =>
-            (m.shortcode && m.shortcode === shortcode) ||
-            (m.permalink &&
-              m.permalink.toLowerCase().includes(shortcode.toLowerCase()))
-        );
-        if (found) break;
-
-        afterCursor = response.data?.paging?.cursors?.after || null;
-        if (!afterCursor || !response.data?.paging?.next) break;
+        const indexObj = {
+          items,
+          byShortcode,
+          expiresAt: Date.now() + this.mediaCacheTtlMs,
+        };
+        setBoundedCache(this.igMediaIndexCache, cacheKey, indexObj, 10);
+        return indexObj;
+      } catch (err) {
+        throw classifyAxiosOrMetaError(err);
+      } finally {
+        this.pendingIgMediaFetches.delete(cacheKey);
       }
+    })();
+
+    this.pendingIgMediaFetches.set(cacheKey, fetchPromise);
+    return fetchPromise;
+  }
+
+  async fetchInstagramGraphMetrics({
+    normalizedUrl,
+    inferredCategory,
+    pageName,
+    pagePostId,
+    token,
+    stats = null,
+  }) {
+    const shortcode = extractInstagramShortcode(normalizedUrl) || pagePostId;
+    if (!shortcode) {
+      throw new MetaFetchError("Could not extract Instagram shortcode from URL.", {
+        code: "INVALID_INSTAGRAM_URL",
+        retryable: false,
+      });
+    }
+
+    const accountIds = await this.getAuthorizedInstagramAccountIds(token, stats);
+    if (accountIds.length === 0) {
+      throw new MetaFetchError(
+        "No authorized Instagram Business Account linked to token.",
+        { code: "IG_ACCOUNT_NOT_LINKED", retryable: false }
+      );
+    }
+
+    const lowerShortcode = shortcode.toLowerCase();
+    for (const accountId of accountIds) {
+      const indexObj = await this.getInstagramAccountMediaIndex(
+        accountId,
+        token,
+        stats
+      );
+      const found =
+        indexObj.byShortcode.get(shortcode) ||
+        indexObj.items.find(
+          (m) =>
+            m.permalink && m.permalink.toLowerCase().includes(lowerShortcode)
+        );
 
       if (!found) continue;
 
@@ -521,6 +693,7 @@ export class MetaApiService {
 
       // Query insights only for the native "views" metric; never substitute impressions/reach.
       try {
+        if (stats) stats.graphCalls += 1;
         const insRes = await this.http.get(`/${found.id}/insights`, {
           params: { metric: "views", access_token: token },
         });
@@ -602,12 +775,71 @@ export class MetaApiService {
     );
   }
 
+  async getFacebookPageFeedIndex(
+    targetPageId,
+    effectiveToken,
+    postFields,
+    stats = null
+  ) {
+    const cacheKey = `${hashTokenKey(effectiveToken)}:${targetPageId}`;
+    const cached = this.fbFeedIndexCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      if (stats) stats.mediaCacheHits += 1;
+      return cached;
+    }
+
+    if (this.pendingFbFeedFetches.has(cacheKey)) {
+      return this.pendingFbFeedFetches.get(cacheKey);
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        const items = [];
+        let afterCursor = null;
+
+        for (let pageIdx = 0; pageIdx < 3; pageIdx += 1) {
+          if (stats) stats.graphCalls += 1;
+          const response = await this.http.get(`/${targetPageId}/feed`, {
+            params: {
+              fields: postFields,
+              limit: 100,
+              ...(afterCursor ? { after: afterCursor } : {}),
+              access_token: effectiveToken,
+            },
+          });
+          await this.checkRateLimitHeaders(response.headers);
+
+          const pageItems = response.data?.data || [];
+          items.push(...pageItems);
+
+          afterCursor = response.data?.paging?.cursors?.after || null;
+          if (!afterCursor || !response.data?.paging?.next) break;
+        }
+
+        const indexObj = {
+          items,
+          expiresAt: Date.now() + this.mediaCacheTtlMs,
+        };
+        setBoundedCache(this.fbFeedIndexCache, cacheKey, indexObj, 10);
+        return indexObj;
+      } catch (err) {
+        throw classifyAxiosOrMetaError(err);
+      } finally {
+        this.pendingFbFeedFetches.delete(cacheKey);
+      }
+    })();
+
+    this.pendingFbFeedFetches.set(cacheKey, fetchPromise);
+    return fetchPromise;
+  }
+
   async fetchFacebookGraphMetrics({
     normalizedUrl,
     inferredCategory,
     pageName,
     pagePostId,
     token,
+    stats = null,
   }) {
     const { pageHandle, ownerPageId, postId, fbid, isPhotoUrl } =
       extractFacebookTarget(normalizedUrl);
@@ -617,7 +849,7 @@ export class MetaApiService {
 
     // Map User Access Token to matching Page Access Token when /me/accounts is available
     try {
-      const managedPages = await this.getManagedFacebookPages(token);
+      const managedPages = await this.getManagedFacebookPages(token, stats);
       if (managedPages.length > 0) {
         const matchedPage = pageHandle
           ? managedPages.find(
@@ -637,7 +869,10 @@ export class MetaApiService {
       }
     } catch (err) {
       const classified = classifyAxiosOrMetaError(err);
-      if (classified.retryable) throw classified;
+      if (classified.retryable || isNonRetryableTokenAuthError(classified)) {
+        throw classified;
+      }
+      // Code 100 on /me/accounts can occur when token is already a Page token; continue only if targetPageId exists
       if (!targetPageId) throw classified;
     }
 
@@ -655,6 +890,7 @@ export class MetaApiService {
     // 1a. Photo node direct lookup for /photo/?fbid=... or /photo.php?fbid=...
     if (isPhotoUrl && fbid && /^\d+$/.test(fbid)) {
       try {
+        if (stats) stats.graphCalls += 1;
         const photoRes = await this.http.get(`/${fbid}`, {
           params: {
             fields:
@@ -666,13 +902,16 @@ export class MetaApiService {
         if (photoRes.data?.id) found = photoRes.data;
       } catch (photoErr) {
         const classified = classifyAxiosOrMetaError(photoErr);
-        if (classified.retryable) throw classified;
+        if (classified.retryable || isNonRetryableTokenAuthError(classified)) {
+          throw classified;
+        }
       }
     }
 
     // 1b. Direct Post lookup when numeric postId and targetPageId exist
     if (!found && targetPageId && postId && /^\d+$/.test(postId)) {
       try {
+        if (stats) stats.graphCalls += 1;
         const directRes = await this.http.get(`/${targetPageId}_${postId}`, {
           params: {
             fields: postFields,
@@ -683,47 +922,31 @@ export class MetaApiService {
         if (directRes.data?.id) found = directRes.data;
       } catch (directErr) {
         const classified = classifyAxiosOrMetaError(directErr);
-        if (classified.retryable) throw classified;
+        if (classified.retryable || isNonRetryableTokenAuthError(classified)) {
+          throw classified;
+        }
       }
     }
 
-    // 2. Fallback to Page feed lookup (up to 3 pages)
+    // 2. Fallback to cached Page feed lookup
     if (!found && targetPageId) {
-      let afterCursor = null;
       const lookupId = postId || pagePostId;
-
-      for (let pageIdx = 0; pageIdx < 3; pageIdx += 1) {
-        let response;
-        try {
-          response = await this.http.get(`/${targetPageId}/feed`, {
-            params: {
-              fields: postFields,
-              limit: 100,
-              ...(afterCursor ? { after: afterCursor } : {}),
-              access_token: effectiveToken,
-            },
-          });
-          await this.checkRateLimitHeaders(response.headers);
-        } catch (err) {
-          throw classifyAxiosOrMetaError(err);
+      const feedIndex = await this.getFacebookPageFeedIndex(
+        targetPageId,
+        effectiveToken,
+        postFields,
+        stats
+      );
+      found = feedIndex.items.find((item) => {
+        if (lookupId && String(item.id).includes(lookupId)) return true;
+        if (
+          item.permalink_url &&
+          sameFacebookPermalink(item.permalink_url, normalizedUrl)
+        ) {
+          return true;
         }
-
-        const items = response.data?.data || [];
-        found = items.find((item) => {
-          if (lookupId && String(item.id).includes(lookupId)) return true;
-          if (
-            item.permalink_url &&
-            sameFacebookPermalink(item.permalink_url, normalizedUrl)
-          ) {
-            return true;
-          }
-          return false;
-        });
-        if (found) break;
-
-        afterCursor = response.data?.paging?.cursors?.after || null;
-        if (!afterCursor || !response.data?.paging?.next) break;
-      }
+        return false;
+      });
     }
 
     if (!found) {

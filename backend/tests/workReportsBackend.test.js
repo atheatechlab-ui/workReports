@@ -1527,3 +1527,263 @@ test("Public client preview endpoint returns paginated batches with hasMore, uni
     await srv.close();
   }
 });
+
+test("MetaApiService short-circuits non-retryable auth errors, avoids caching retryable errors, and caches page/media lookups", async () => {
+  // 1. Non-retryable 190/492 stops on first Graph failure (no directPost/feed calls) and short-circuits subsequent URLs
+  const graphPathsCalled = [];
+  let publicCallCount = 0;
+  const authFailMeta = new MetaApiService({
+    httpClient: {
+      async get(path) {
+        graphPathsCalled.push(path);
+        const err = new Error("Role/2FA error");
+        err.response = {
+          status: 400,
+          data: {
+            error: {
+              code: 190,
+              error_subcode: 492,
+              message: "The user must be an administrator, editor, or moderator of the page",
+            },
+          },
+        };
+        throw err;
+      },
+    },
+    publicHttpClient: {
+      async get() {
+        publicCallCount += 1;
+        return {
+          status: 200,
+          data: '<html><script>"reaction_count":{"count":12},"total_comment_count":1</script></html>',
+        };
+      },
+    },
+  });
+
+  const stats = { graphCalls: 0, graphShortCircuits: 0, publicFallbacks: 0, mediaCacheHits: 0 };
+  for (let i = 1; i <= 5; i += 1) {
+    const res = await authFailMeta.fetchPostMetrics({
+      normalizedUrl: `https://facebook.com/791909800676074/posts/${1000 + i}/`,
+      platform: "Facebook",
+      inferredCategory: "Static Post",
+      stats,
+    });
+    assert.equal(res.likes, 12);
+  }
+  assert.equal(graphPathsCalled.length, 1, "Only 1 /me/accounts probe should occur before short-circuiting");
+  assert.equal(stats.graphShortCircuits, 4, "Remaining 4 links must short-circuit Graph API");
+  assert.equal(publicCallCount, 5);
+
+  // 2. Retryable 429 error must NOT be cached or short-circuited
+  let transientAttempt = 0;
+  const transientMeta = new MetaApiService({
+    httpClient: {
+      async get(path) {
+        transientAttempt += 1;
+        if (transientAttempt === 1) {
+          const err = new Error("Rate limit");
+          err.response = { status: 429, data: { error: { code: 4, message: "Rate limit" } } };
+          throw err;
+        }
+        if (path === "/me/accounts") {
+          return {
+            headers: {},
+            data: { data: [{ id: "p1", name: "Page 1", access_token: "tok1" }] },
+          };
+        }
+        return {
+          headers: {},
+          data: {
+            id: "p1_777",
+            message: "Recovered Graph post",
+            reactions: { summary: { total_count: 50 } },
+            comments: { summary: { total_count: 4 } },
+          },
+        };
+      },
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      transientMeta.fetchPostMetrics({
+        normalizedUrl: "https://facebook.com/Page1/posts/777/",
+        platform: "Facebook",
+        inferredCategory: "Static Post",
+      }),
+    (err) => err.retryable === true && err.code === "META_RATE_OR_TEMP_4"
+  );
+  const recovered = await transientMeta.fetchPostMetrics({
+    normalizedUrl: "https://facebook.com/Page1/posts/777/",
+    platform: "Facebook",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(recovered.likes, 50);
+  assert.equal(recovered.dataSource, "Meta Graph API");
+
+  // 3. Cached /media index across multiple IG links + cross-token isolation
+  const igCallsByPath = new Map();
+  const cachedGraphMeta = new MetaApiService({
+    httpClient: {
+      async get(path, cfg) {
+        const tok = cfg?.params?.access_token || "";
+        const key = `${tok}:${path}`;
+        igCallsByPath.set(key, (igCallsByPath.get(key) || 0) + 1);
+        if (path === "/me/accounts") {
+          return {
+            headers: {},
+            data: {
+              data: [
+                {
+                  id: "pg_1",
+                  instagram_business_account: {
+                    id: tok === "tokA" ? "ig_acct_A" : "ig_acct_B",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (path === "/ig_acct_A/media" || path === "/ig_acct_B/media") {
+          return {
+            headers: {},
+            data: {
+              data: [
+                { id: "m1", shortcode: "Code1", media_type: "IMAGE", like_count: 10, comments_count: 1 },
+                { id: "m2", shortcode: "Code2", media_type: "IMAGE", like_count: 20, comments_count: 2 },
+                { id: "m3", shortcode: "Code3", media_type: "IMAGE", like_count: 30, comments_count: 3 },
+              ],
+            },
+          };
+        }
+        return { headers: {}, data: { data: [] } };
+      },
+    },
+  });
+
+  const igStats = { graphCalls: 0, graphShortCircuits: 0, publicFallbacks: 0, mediaCacheHits: 0 };
+  for (const sc of ["Code1", "Code2", "Code3"]) {
+    await cachedGraphMeta.fetchInstagramGraphMetrics({
+      normalizedUrl: `https://instagram.com/p/${sc}/`,
+      inferredCategory: "Static Post",
+      token: "tokA",
+      stats: igStats,
+    });
+  }
+  assert.equal(igCallsByPath.get("tokA:/ig_acct_A/media"), 1, "IG media feed must be fetched once and reused");
+  assert.equal(igStats.mediaCacheHits, 2);
+
+  // Different token must not reuse tokA's IG account or media cache
+  await cachedGraphMeta.fetchInstagramGraphMetrics({
+    normalizedUrl: "https://instagram.com/p/Code1/",
+    inferredCategory: "Static Post",
+    token: "tokB",
+  });
+  assert.equal(igCallsByPath.get("tokB:/ig_acct_B/media"), 1);
+});
+
+test("Sliding worker pool skips fresh reconcile, keeps concurrency bounded, preserves counters, and reports serverless deferrals", async () => {
+  const env = createTestEnvironment();
+  const client = await env.reportService.createClient({ name: "Perf Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Perf Report",
+    status: "Published",
+  });
+
+  // Track WorkEntry.find calls during processImportJob to verify fresh jobs skip reconciliation
+  let workEntryFindCount = 0;
+  const origFind = env.models.WorkEntry.find.bind(env.models.WorkEntry);
+  env.models.WorkEntry.find = (...args) => {
+    workEntryFindCount += 1;
+    return origFind(...args);
+  };
+
+  let inFlight = 0;
+  let maxObservedConcurrency = 0;
+  const flakyAttempts = new Map();
+
+  const perfMeta = {
+    async fetchPostMetrics({ normalizedUrl, platform, inferredCategory, pageName, pagePostId }) {
+      inFlight += 1;
+      maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight);
+      try {
+        if (normalizedUrl.includes("Post_3")) {
+          // Slow item that shouldn't stall fast items in the sliding pool
+          await new Promise((r) => setTimeout(r, 40));
+          const c = (flakyAttempts.get(normalizedUrl) || 0) + 1;
+          flakyAttempts.set(normalizedUrl, c);
+          if (c === 1) {
+            throw classifyAxiosOrMetaError({ code: "ETIMEDOUT", message: "timeout" });
+          }
+        } else if (normalizedUrl.includes("Post_7")) {
+          throw classifyAxiosOrMetaError({
+            response: { status: 404, data: { error: { code: 100, message: "Missing" } } },
+          });
+        } else {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return new MetaApiService().buildMockResponse({
+          normalizedUrl,
+          platform,
+          inferredCategory,
+          pageName,
+          pagePostId,
+        });
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  };
+
+  const urls = [];
+  for (let i = 1; i <= 15; i += 1) {
+    urls.push(`https://www.instagram.com/p/Post_${i}/`);
+  }
+  urls.push("https://www.instagram.com/p/Post_1/?utm_source=dup"); // 1 in-batch duplicate
+
+  const job = await env.importService.submitImport({
+    clientId: client.id,
+    reportId: report.id,
+    sourceType: "bulk_paste",
+    rows: urls.map((url, idx) => ({ rowIndex: idx + 1, url })),
+  });
+  assert.equal(job.total, 16);
+  assert.equal(job.duplicate, 1);
+  assert.equal(job.pending, 15);
+
+  // Reset counter after submitImport to inspect worker-only WorkEntry.find calls
+  workEntryFindCount = 0;
+
+  const finished = await processImportJob(job.id, {
+    ...env.models,
+    metaApiService: perfMeta,
+    batchSize: 6,
+    flushSize: 5,
+    concurrency: 4,
+    delayMs: 0,
+    maxRetries: 2,
+    baseBackoffMs: 5,
+  });
+
+  assert.equal(workEntryFindCount, 0, "Fresh job must skip reconcilePendingItemsWithWorkEntries");
+  assert.ok(maxObservedConcurrency >= 2 && maxObservedConcurrency <= 4, `Expected bounded concurrency <= 4, got ${maxObservedConcurrency}`);
+  assert.equal(finished.status, "completed_with_errors");
+  assert.equal(finished.successful, 14);
+  assert.equal(finished.failed, 1);
+  assert.equal(finished.duplicate, 1);
+  assert.equal(finished.pending, 0);
+  assert.equal(finished.processed, 16);
+
+  // Verify serverless enqueueImportJob defers cleanly without firing setImmediate
+  const { enqueueImportJob } = await import("../src/queues/importQueue.js");
+  const prevVercel = process.env.VERCEL;
+  process.env.VERCEL = "1";
+  try {
+    const res = await enqueueImportJob("fake_job_123");
+    assert.equal(res.driver, "mongodb_deferred");
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+  }
+});

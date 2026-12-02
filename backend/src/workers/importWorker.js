@@ -54,7 +54,9 @@ class MongoImportWorker {
         `[ImportWorker] Resuming ${interrupted.length} pending/interrupted import job(s) from MongoDB...`
       );
       for (const job of interrupted) {
-        this.enqueueWithProcessor(String(job._id), processorFn);
+        this.enqueueWithProcessor(String(job._id), (id, opts) =>
+          processorFn(id, { ...opts, isRecovery: true })
+        );
       }
     }
     return interrupted.map((j) => String(j._id));
@@ -97,11 +99,15 @@ class MongoImportWorker {
   }
 
   getStatus() {
+    const isServerless = Boolean(
+      process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    );
     return {
       initialized: this.initialized,
       running: this.isProcessingLoop,
       activeJobId: this.activeJobId,
       queuedCount: this.pendingQueue.length,
+      mode: isServerless ? "serverless_external_worker_required" : "in_process",
     };
   }
 

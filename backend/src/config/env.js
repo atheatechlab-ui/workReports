@@ -62,10 +62,13 @@ export const env = {
   imports: {
     maxUrls: parsePositiveInt(process.env.MAX_IMPORT_URLS, 20000),
     batchSize: parsePositiveInt(process.env.IMPORT_BATCH_SIZE, 100),
-    workerConcurrency: parsePositiveInt(process.env.WORKER_CONCURRENCY, 5),
+    workerConcurrency: Math.min(
+      25,
+      parsePositiveInt(process.env.WORKER_CONCURRENCY, 10)
+    ),
     metaRequestDelayMs: parseNonNegativeInt(
       process.env.META_REQUEST_DELAY_MS,
-      150
+      25
     ),
     maxRetries: parsePositiveInt(process.env.META_MAX_RETRIES, 3),
   },

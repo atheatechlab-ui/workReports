@@ -7,6 +7,7 @@ import { ImportJob } from "../models/ImportJob.js";
 import { ImportJobItem } from "../models/ImportJobItem.js";
 import { FailedImportItem } from "../models/FailedImportItem.js";
 import { enqueueImportJob as defaultEnqueue } from "../queues/importQueue.js";
+import { runWithConcurrency } from "../utils/rateLimiter.js";
 import { normalizeSocialUrl } from "../utils/urlNormalizer.js";
 
 function httpError(message, statusCode = 400) {
@@ -80,6 +81,8 @@ export function createImportService(deps = {}) {
       const defaultStatus = defaults.status || "Published";
       const defaultMember = defaults.member || report.owner || "Account Team";
 
+      const submitStartedMs = performance.now();
+
       // 1. Normalize URLs and detect in-batch duplicates & invalid links
       const seenNormalized = new Set();
       const candidateItems = [];
@@ -129,24 +132,36 @@ export function createImportService(deps = {}) {
         });
       });
 
-      // 2. Check existing WorkEntry URLs in this report in safe chunks
+      // 2. Check existing WorkEntry URLs in this report in bounded parallel chunks
+      const dedupStartedMs = performance.now();
       const existingNormalized = new Set();
       const CHUNK_SIZE = 2000;
       const normalizedList = candidateItems.map((c) => c.normalizedUrl);
-
+      const dedupChunks = [];
       for (let i = 0; i < normalizedList.length; i += CHUNK_SIZE) {
-        const chunk = normalizedList.slice(i, i + CHUNK_SIZE);
-        const existingDocs = await EntryModel.find({
-          reportId: report._id,
-          normalizedUrl: { $in: chunk },
-        })
-          .select("normalizedUrl")
-          .lean();
-
-        for (const doc of existingDocs) {
-          existingNormalized.add(doc.normalizedUrl);
-        }
+        dedupChunks.push(normalizedList.slice(i, i + CHUNK_SIZE));
       }
+
+      if (dedupChunks.length > 0) {
+        await runWithConcurrency(
+          dedupChunks,
+          4,
+          async (chunk) => {
+            const existingDocs = await EntryModel.find({
+              reportId: report._id,
+              normalizedUrl: { $in: chunk },
+            })
+              .select("normalizedUrl")
+              .lean();
+
+            for (const doc of existingDocs) {
+              existingNormalized.add(doc.normalizedUrl);
+            }
+          },
+          0
+        );
+      }
+      const dedupMs = Math.round(performance.now() - dedupStartedMs);
 
       let dbDuplicates = 0;
       const eligibleItems = [];
@@ -176,6 +191,7 @@ export function createImportService(deps = {}) {
       }
 
       // 3. Create ImportJob document
+      const insertStartedMs = performance.now();
       const job = await JobModel.create({
         clientId: client._id,
         reportId: report._id,
@@ -200,36 +216,64 @@ export function createImportService(deps = {}) {
         finishedAt: pending === 0 ? new Date() : null,
       });
 
-      // 4. Bulk-insert eligible ImportJobItem docs in chunks
+      // 4. Bulk-insert eligible ImportJobItem docs in bounded parallel chunks
       if (eligibleItems.length > 0) {
+        const itemChunks = [];
         for (let i = 0; i < eligibleItems.length; i += CHUNK_SIZE) {
-          const chunk = eligibleItems.slice(i, i + CHUNK_SIZE).map((item) => ({
-            ...item,
-            jobId: job._id,
-            clientId: client._id,
-            reportId: report._id,
-            state: "pending",
-          }));
-          await JobItemModel.insertMany(chunk, { ordered: false });
+          itemChunks.push(
+            eligibleItems.slice(i, i + CHUNK_SIZE).map((item) => ({
+              ...item,
+              jobId: job._id,
+              clientId: client._id,
+              reportId: report._id,
+              state: "pending",
+            }))
+          );
         }
+        await runWithConcurrency(
+          itemChunks,
+          3,
+          async (chunk) => {
+            await JobItemModel.insertMany(chunk, { ordered: false });
+          },
+          0
+        );
       }
 
       // 5. Persist upfront invalid-URL FailedImportItem docs
       if (invalidRows.length > 0) {
+        const failChunks = [];
         for (let i = 0; i < invalidRows.length; i += CHUNK_SIZE) {
-          const chunk = invalidRows.slice(i, i + CHUNK_SIZE).map((f) => ({
-            ...f,
-            jobId: job._id,
-            clientId: client._id,
-            reportId: report._id,
-          }));
-          await FailedModel.insertMany(chunk, { ordered: false });
+          failChunks.push(
+            invalidRows.slice(i, i + CHUNK_SIZE).map((f) => ({
+              ...f,
+              jobId: job._id,
+              clientId: client._id,
+              reportId: report._id,
+            }))
+          );
         }
+        await runWithConcurrency(
+          failChunks,
+          3,
+          async (chunk) => {
+            await FailedModel.insertMany(chunk, { ordered: false });
+          },
+          0
+        );
       }
+      const insertMs = Math.round(performance.now() - insertStartedMs);
 
       // 6. Dispatch to MongoDB-backed background worker if any pending URLs remain
       if (pending > 0) {
         await enqueueJob(job._id);
+      }
+
+      const totalMs = Math.round(performance.now() - submitStartedMs);
+      if (total >= 20) {
+        console.log(
+          `[ImportSubmit] job=${job._id} source=${sourceType} total=${total} pending=${pending} duplicate=${duplicate} upfrontFailed=${upfrontFailed} dedupMs=${dedupMs} insertMs=${insertMs} totalMs=${totalMs}`
+        );
       }
 
       return serializeJob(job);
