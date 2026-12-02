@@ -1,0 +1,22 @@
+{
+  "name": "work-reports-backend",
+  "version": "1.0.0",
+  "description": "Dedicated backend for Work Reports CRM & Meta API batch ingestion",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/workReportsBackend.test.js"
+  },
+  "dependencies": {
+    "axios": "^1.13.2",
+    "cors": "^2.8.6",
+    "csv-parse": "^6.1.0",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "mongoose": "^9.0.0",
+    "multer": "^2.0.2",
+    "xlsx": "^0.18.5"
+  }
+}
