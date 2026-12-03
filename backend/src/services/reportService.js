@@ -5,9 +5,220 @@ import { Report } from "../models/Report.js";
 import { ClientPreviewToken } from "../models/ClientPreviewToken.js";
 import { WorkEntry } from "../models/WorkEntry.js";
 import { serializeWorkEntriesToCsv } from "../utils/csvExport.js";
+import { MetaApiService } from "./metaApiService.js";
+import { normalizeSocialUrl } from "../utils/urlNormalizer.js";
 
 function httpError(message, statusCode = 400) {
   return Object.assign(new Error(message), { statusCode });
+}
+
+const METRIC_FIELDS = ["views", "likes", "shares", "comments"];
+const REPORT_TOTAL_FIELDS = [
+  "totalViews",
+  "totalLikes",
+  "totalComments",
+  "totalShares",
+];
+
+function resolveReportStatsWithOverrides(calculatedStats, overrides = {}) {
+  const calc = {
+    totalEntries: calculatedStats?.totalEntries || 0,
+    reelsCount: calculatedStats?.reelsCount || 0,
+    staticCount: calculatedStats?.staticCount || 0,
+    totalViews: coerceNullableMetric(calculatedStats?.totalViews),
+    totalLikes: coerceNullableMetric(calculatedStats?.totalLikes),
+    totalShares: coerceNullableMetric(calculatedStats?.totalShares),
+    totalComments: coerceNullableMetric(calculatedStats?.totalComments),
+  };
+  const metricOverrides = {
+    totalViews: coerceNullableMetric(overrides?.totalViews),
+    totalLikes: coerceNullableMetric(overrides?.totalLikes),
+    totalComments: coerceNullableMetric(overrides?.totalComments),
+    totalShares: coerceNullableMetric(overrides?.totalShares),
+    updatedAt: overrides?.updatedAt || null,
+    updatedBy: overrides?.updatedBy || null,
+  };
+  const stats = {
+    ...calc,
+    totalViews:
+      metricOverrides.totalViews !== null
+        ? metricOverrides.totalViews
+        : calc.totalViews,
+    totalLikes:
+      metricOverrides.totalLikes !== null
+        ? metricOverrides.totalLikes
+        : calc.totalLikes,
+    totalComments:
+      metricOverrides.totalComments !== null
+        ? metricOverrides.totalComments
+        : calc.totalComments,
+    totalShares:
+      metricOverrides.totalShares !== null
+        ? metricOverrides.totalShares
+        : calc.totalShares,
+  };
+
+  return { stats, calculatedStats: calc, metricOverrides };
+}
+
+function coerceNullableMetric(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+  }
+  return null;
+}
+
+function parseMetricOverrideValue(raw, fieldName) {
+  if (raw === null || raw === "") return null;
+  if (typeof raw === "boolean" || typeof raw === "object") {
+    throw httpError(
+      `Invalid ${fieldName}: must be a non-negative integer or null.`,
+      400
+    );
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
+      throw httpError(
+        `Invalid ${fieldName}: must be a non-negative integer or null.`,
+        400
+      );
+    }
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!/^\d+$/.test(trimmed)) {
+      throw httpError(
+        `Invalid ${fieldName}: must be a non-negative integer or null.`,
+        400
+      );
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) {
+      throw httpError(
+        `Invalid ${fieldName}: value exceeds safe integer range.`,
+        400
+      );
+    }
+    return parsed;
+  }
+  throw httpError(
+    `Invalid ${fieldName}: must be a non-negative integer or null.`,
+    400
+  );
+}
+
+function effectiveMetricExpr(field) {
+  return {
+    $ifNull: [`$metricOverrides.${field}`, { $ifNull: [`$${field}`, null] }],
+  };
+}
+
+export function resolveEffectiveEntryMetrics(entry = {}) {
+  const overrides = entry.metricOverrides || {};
+  const originalMetrics = {};
+  const effectiveMetrics = {};
+  const metricOverrides = {};
+
+  for (const field of METRIC_FIELDS) {
+    const orig = coerceNullableMetric(entry[field]);
+    const over = coerceNullableMetric(overrides[field]);
+    originalMetrics[field] = orig;
+    metricOverrides[field] = over;
+    effectiveMetrics[field] = over !== null ? over : orig;
+  }
+
+  return {
+    effectiveMetrics,
+    originalMetrics,
+    metricOverrides: {
+      ...metricOverrides,
+      updatedAt: overrides.updatedAt || null,
+      updatedBy: overrides.updatedBy || null,
+    },
+  };
+}
+
+function buildEffectiveMetricMeta(entry, effectiveMetrics, metricOverrides) {
+  const baseDetails =
+    entry.metricDetails && typeof entry.metricDetails === "object"
+      ? { ...entry.metricDetails }
+      : {};
+  let hasOverride = false;
+
+  for (const field of METRIC_FIELDS) {
+    if (metricOverrides[field] !== null) {
+      hasOverride = true;
+      baseDetails[field] = {
+        ...(baseDetails[field] || {}),
+        value: metricOverrides[field],
+        status: "manual_override",
+        source: "super_admin_override",
+      };
+    }
+  }
+
+  if (!hasOverride) {
+    return {
+      metricStatus: entry.metricStatus || "unavailable",
+      metricDetails: baseDetails,
+    };
+  }
+
+  const anyAvailable = METRIC_FIELDS.some(
+    (field) => effectiveMetrics[field] !== null
+  );
+  if (!anyAvailable) {
+    return {
+      metricStatus: entry.metricStatus || "unavailable",
+      metricDetails: baseDetails,
+    };
+  }
+
+  const applicableComplete =
+    (entry.category !== "Reel" || effectiveMetrics.views !== null) &&
+    effectiveMetrics.likes !== null &&
+    effectiveMetrics.comments !== null;
+
+  return {
+    metricStatus: applicableComplete ? "verified" : "partial",
+    metricDetails: baseDetails,
+  };
+}
+
+function formatAdminWorkEntry(entry) {
+  const { effectiveMetrics, originalMetrics, metricOverrides } =
+    resolveEffectiveEntryMetrics(entry);
+  const { metricStatus, metricDetails } = buildEffectiveMetricMeta(
+    entry,
+    effectiveMetrics,
+    metricOverrides
+  );
+  const hasMetricOverrides = METRIC_FIELDS.some(
+    (field) => metricOverrides[field] !== null
+  );
+
+  return {
+    ...entry,
+    id: String(entry._id),
+    views: effectiveMetrics.views,
+    likes: effectiveMetrics.likes,
+    shares: effectiveMetrics.shares,
+    comments: effectiveMetrics.comments,
+    originalMetrics,
+    metricOverrides,
+    metricStatus,
+    metricDetails,
+    hasMetricOverrides,
+  };
 }
 
 function sanitizePublicThumbnail(rawUrl = "") {
@@ -92,21 +303,31 @@ async function aggregateEntryStats(EntryModel, matchFilter) {
         staticCount: {
           $sum: { $cond: [{ $eq: ["$category", "Static Post"] }, 1, 0] },
         },
-        totalViews: { $sum: { $ifNull: ["$views", 0] } },
+        totalViews: { $sum: { $ifNull: [effectiveMetricExpr("views"), 0] } },
         viewsAvailableCount: {
-          $sum: { $cond: [{ $ne: ["$views", null] }, 1, 0] },
+          $sum: {
+            $cond: [{ $ne: [effectiveMetricExpr("views"), null] }, 1, 0],
+          },
         },
-        totalLikes: { $sum: { $ifNull: ["$likes", 0] } },
+        totalLikes: { $sum: { $ifNull: [effectiveMetricExpr("likes"), 0] } },
         likesAvailableCount: {
-          $sum: { $cond: [{ $ne: ["$likes", null] }, 1, 0] },
+          $sum: {
+            $cond: [{ $ne: [effectiveMetricExpr("likes"), null] }, 1, 0],
+          },
         },
-        totalShares: { $sum: { $ifNull: ["$shares", 0] } },
+        totalShares: { $sum: { $ifNull: [effectiveMetricExpr("shares"), 0] } },
         sharesAvailableCount: {
-          $sum: { $cond: [{ $ne: ["$shares", null] }, 1, 0] },
+          $sum: {
+            $cond: [{ $ne: [effectiveMetricExpr("shares"), null] }, 1, 0],
+          },
         },
-        totalComments: { $sum: { $ifNull: ["$comments", 0] } },
+        totalComments: {
+          $sum: { $ifNull: [effectiveMetricExpr("comments"), 0] },
+        },
         commentsAvailableCount: {
-          $sum: { $cond: [{ $ne: ["$comments", null] }, 1, 0] },
+          $sum: {
+            $cond: [{ $ne: [effectiveMetricExpr("comments"), null] }, 1, 0],
+          },
         },
       },
     },
@@ -128,6 +349,130 @@ export function createReportService(models = {}) {
   const ReportModel = models.Report || Report;
   const TokenModel = models.ClientPreviewToken || ClientPreviewToken;
   const EntryModel = models.WorkEntry || WorkEntry;
+  const metaFetcher = models.metaApiService || new MetaApiService();
+
+  function resolveViewsOrPreserve(fetchedVal, existingVal, clearPolluted = false) {
+    if (typeof fetchedVal === "number" && Number.isFinite(fetchedVal)) {
+      return Math.trunc(fetchedVal);
+    }
+    if (clearPolluted) return null;
+    return typeof existingVal === "number" && Number.isFinite(existingVal)
+      ? Math.trunc(existingVal)
+      : null;
+  }
+
+  async function refreshSingleEntry(existing) {
+    const normalizedUrl =
+      existing.normalizedUrl ||
+      normalizeSocialUrl(existing.postUrl).normalizedUrl ||
+      existing.postUrl;
+
+    let fetched;
+    try {
+      fetched = await metaFetcher.fetchPostMetrics({
+        normalizedUrl,
+        platform: existing.platform,
+        inferredCategory: existing.category,
+        pageName: existing.page,
+        pagePostId: existing.pagePostId,
+        skipOptionalMetadata: true,
+      });
+    } catch (err) {
+      return {
+        refreshed: false,
+        updated: false,
+        errorCode: err.code || "REFRESH_FAILED",
+        message: err.message || "Could not refresh live views.",
+        entry: formatAdminWorkEntry(existing),
+      };
+    }
+
+    const now = fetched.fetchedAt ? new Date(fetched.fetchedAt) : new Date();
+    const isReel = existing.category === "Reel";
+    const prevCaptionLower = String(existing.caption || "").trim().toLowerCase();
+    const clearLeaked2019 =
+      isReel && existing.views === 2019 && fetched.views === null;
+    const clearWatchPollution = isReel && prevCaptionLower === "popular videos";
+
+    const nextViews = resolveViewsOrPreserve(
+      fetched.views,
+      existing.views,
+      clearLeaked2019 || clearWatchPollution
+    );
+
+    const existingLikes = coerceNullableMetric(existing.likes);
+    const existingComments = coerceNullableMetric(existing.comments);
+    const existingShares = coerceNullableMetric(existing.shares);
+
+    const rawViewsDetail = fetched.metricDetails?.views || {};
+    let nextViewsDetail;
+    if (typeof nextViews === "number") {
+      nextViewsDetail = { status: "verified", reason: "" };
+    } else if (!isReel) {
+      nextViewsDetail = {
+        status: "not_applicable",
+        reason:
+          rawViewsDetail.reason ||
+          "Views are not provided by the platform for static posts.",
+      };
+    } else {
+      nextViewsDetail = {
+        status: rawViewsDetail.status || "unavailable",
+        reason: rawViewsDetail.reason || "Video view count unavailable.",
+      };
+    }
+
+    const existingDetails =
+      existing.metricDetails && typeof existing.metricDetails === "object"
+        ? { ...existing.metricDetails }
+        : {};
+    const nextMetricDetails = {
+      ...existingDetails,
+      views: nextViewsDetail,
+    };
+
+    const nextMetricStatus =
+      existingLikes !== null &&
+      existingComments !== null &&
+      (!isReel || nextViews !== null)
+        ? "verified"
+        : [nextViews, existingLikes, existingComments, existingShares].some(
+              (v) => typeof v === "number"
+            )
+          ? "partial"
+          : "unavailable";
+
+    // Strictly update views & fetch provenance only — never overwrite Likes, Comments, Shares, caption, or overrides.
+    const updatedDoc = await EntryModel.findOneAndUpdate(
+      { _id: existing._id, clientId: existing.clientId, reportId: existing.reportId },
+      {
+        $set: {
+          views: nextViews,
+          dataSource: fetched.dataSource || existing.dataSource || "",
+          metricStatus: nextMetricStatus,
+          metricDetails: nextMetricDetails,
+          fetchedAt: now,
+          lastUpdatedAt: now,
+        },
+      },
+      { returnDocument: "after", new: true }
+    );
+
+    await ReportModel.updateOne(
+      { _id: existing.reportId, clientId: existing.clientId },
+      { $set: { updatedAt: now } }
+    );
+
+    const plainUpdated = updatedDoc?.toObject
+      ? updatedDoc.toObject()
+      : updatedDoc || existing;
+
+    return {
+      refreshed: true,
+      updated: true,
+      entry: formatAdminWorkEntry(plainUpdated),
+    };
+  }
 
   return {
     async listClients() {
@@ -149,7 +494,7 @@ export function createReportService(models = {}) {
             $group: {
               _id: "$clientId",
               totalDeliverables: { $sum: 1 },
-              totalViews: { $sum: { $ifNull: ["$views", 0] } },
+              totalViews: { $sum: { $ifNull: [effectiveMetricExpr("views"), 0] } },
             },
           },
         ]),
@@ -187,7 +532,7 @@ export function createReportService(models = {}) {
             $group: {
               _id: null,
               totalDeliverables: { $sum: 1 },
-              totalViews: { $sum: { $ifNull: ["$views", 0] } },
+              totalViews: { $sum: { $ifNull: [effectiveMetricExpr("views"), 0] } },
             },
           },
         ]),
@@ -293,13 +638,53 @@ export function createReportService(models = {}) {
                       $cond: [{ $eq: ["$category", "Static Post"] }, 1, 0],
                     },
                   },
-                  totalViews: { $sum: { $ifNull: ["$views", 0] } },
-                  viewsAvailableCount: {
-                    $sum: { $cond: [{ $ne: ["$views", null] }, 1, 0] },
+                  totalViews: {
+                    $sum: { $ifNull: [effectiveMetricExpr("views"), 0] },
                   },
-                  totalLikes: { $sum: { $ifNull: ["$likes", 0] } },
+                  viewsAvailableCount: {
+                    $sum: {
+                      $cond: [
+                        { $ne: [effectiveMetricExpr("views"), null] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  totalLikes: {
+                    $sum: { $ifNull: [effectiveMetricExpr("likes"), 0] },
+                  },
                   likesAvailableCount: {
-                    $sum: { $cond: [{ $ne: ["$likes", null] }, 1, 0] },
+                    $sum: {
+                      $cond: [
+                        { $ne: [effectiveMetricExpr("likes"), null] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  totalShares: {
+                    $sum: { $ifNull: [effectiveMetricExpr("shares"), 0] },
+                  },
+                  sharesAvailableCount: {
+                    $sum: {
+                      $cond: [
+                        { $ne: [effectiveMetricExpr("shares"), null] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  totalComments: {
+                    $sum: { $ifNull: [effectiveMetricExpr("comments"), 0] },
+                  },
+                  commentsAvailableCount: {
+                    $sum: {
+                      $cond: [
+                        { $ne: [effectiveMetricExpr("comments"), null] },
+                        1,
+                        0,
+                      ],
+                    },
                   },
                 },
               },
@@ -310,16 +695,23 @@ export function createReportService(models = {}) {
 
       return reports.map((report) => {
         const st = statsMap.get(String(report._id));
+        const rawCalculated = {
+          totalEntries: st?.totalEntries || 0,
+          reelsCount: st?.reelsCount || 0,
+          staticCount: st?.staticCount || 0,
+          totalViews: st?.viewsAvailableCount > 0 ? st.totalViews : null,
+          totalLikes: st?.likesAvailableCount > 0 ? st.totalLikes : null,
+          totalShares: st?.sharesAvailableCount > 0 ? st.totalShares : null,
+          totalComments: st?.commentsAvailableCount > 0 ? st.totalComments : null,
+        };
+        const { stats, calculatedStats, metricOverrides } =
+          resolveReportStatsWithOverrides(rawCalculated, report.metricOverrides);
         return {
           ...report,
           id: String(report._id),
-          stats: {
-            totalEntries: st?.totalEntries || 0,
-            reelsCount: st?.reelsCount || 0,
-            staticCount: st?.staticCount || 0,
-            totalViews: st?.viewsAvailableCount > 0 ? st.totalViews : null,
-            totalLikes: st?.likesAvailableCount > 0 ? st.totalLikes : null,
-          },
+          stats,
+          calculatedStats,
+          metricOverrides,
         };
       });
     },
@@ -334,15 +726,19 @@ export function createReportService(models = {}) {
       }).lean();
       if (!report) throw httpError("Report not found for this client", 404);
 
-      const stats = await aggregateEntryStats(EntryModel, {
+      const rawCalculated = await aggregateEntryStats(EntryModel, {
         clientId: report.clientId,
         reportId: report._id,
       });
+      const { stats, calculatedStats, metricOverrides } =
+        resolveReportStatsWithOverrides(rawCalculated, report.metricOverrides);
 
       return {
         ...report,
         id: String(report._id),
         stats,
+        calculatedStats,
+        metricOverrides,
       };
     },
 
@@ -445,6 +841,75 @@ export function createReportService(models = {}) {
       return { ...existing.toObject(), id: String(existing._id) };
     },
 
+    async updateReportTotals(
+      clientId,
+      reportId,
+      payload = {},
+      actor = {}
+    ) {
+      assertValidObjectId(clientId, "clientId");
+      assertValidObjectId(reportId, "reportId");
+
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw httpError("Request body must be a JSON object.", 400);
+      }
+
+      const providedFields = REPORT_TOTAL_FIELDS.filter(
+        (field) =>
+          Object.prototype.hasOwnProperty.call(payload, field) &&
+          payload[field] !== undefined
+      );
+      if (providedFields.length === 0) {
+        throw httpError(
+          "Provide at least one total field (totalViews, totalLikes, totalComments, totalShares).",
+          400
+        );
+      }
+
+      const existing = await ReportModel.findOne({
+        _id: reportId,
+        clientId,
+      }).lean();
+      if (!existing) {
+        throw httpError("Report not found for this client", 404);
+      }
+
+      const currentOverrides = existing.metricOverrides || {};
+      const nextOverrides = {
+        totalViews: coerceNullableMetric(currentOverrides.totalViews),
+        totalLikes: coerceNullableMetric(currentOverrides.totalLikes),
+        totalComments: coerceNullableMetric(currentOverrides.totalComments),
+        totalShares: coerceNullableMetric(currentOverrides.totalShares),
+        updatedAt: new Date(),
+        updatedBy:
+          String(actor?.name || actor?.role || "super_admin").trim() ||
+          "super_admin",
+      };
+
+      for (const field of providedFields) {
+        nextOverrides[field] = parseMetricOverrideValue(payload[field], field);
+      }
+
+      const anyActiveOverride = REPORT_TOTAL_FIELDS.some(
+        (field) => nextOverrides[field] !== null
+      );
+      if (!anyActiveOverride) {
+        nextOverrides.updatedAt = null;
+        nextOverrides.updatedBy = null;
+      }
+
+      const updatedDoc = await ReportModel.findOneAndUpdate(
+        { _id: reportId, clientId },
+        { $set: { metricOverrides: nextOverrides, updatedAt: new Date() } },
+        { returnDocument: "after", new: true }
+      );
+      if (!updatedDoc) {
+        throw httpError("Report not found for this client", 404);
+      }
+
+      return this.getReportById(clientId, reportId);
+    },
+
     async togglePublish(clientId, reportId) {
       const report = await this.getReportById(clientId, reportId);
       const nextStatus = report.status === "Published" ? "Draft" : "Published";
@@ -545,7 +1010,7 @@ export function createReportService(models = {}) {
       }
 
       return {
-        entries: entries.map((e) => ({ ...e, id: String(e._id) })),
+        entries: entries.map((e) => formatAdminWorkEntry(e)),
         pagination: {
           page: safePage,
           limit: safeLimit,
@@ -557,6 +1022,253 @@ export function createReportService(models = {}) {
           reel: reelCount,
           staticPost: staticPostCount,
         },
+      };
+    },
+
+    async updateWorkEntryMetrics(
+      clientId,
+      reportId,
+      entryId,
+      payload = {},
+      actor = {}
+    ) {
+      assertValidObjectId(clientId, "clientId");
+      assertValidObjectId(reportId, "reportId");
+      assertValidObjectId(entryId, "entryId");
+
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw httpError("Request body must be a JSON object.", 400);
+      }
+
+      const providedFields = METRIC_FIELDS.filter(
+        (field) =>
+          Object.prototype.hasOwnProperty.call(payload, field) &&
+          payload[field] !== undefined
+      );
+      if (providedFields.length === 0) {
+        throw httpError(
+          "Provide at least one metric field (views, likes, shares, comments).",
+          400
+        );
+      }
+
+      const existing = await EntryModel.findOne({
+        _id: entryId,
+        clientId,
+        reportId,
+      }).lean();
+      if (!existing) {
+        throw httpError("Work entry not found for this report.", 404);
+      }
+
+      const currentOverrides = existing.metricOverrides || {};
+      const nextOverrides = {
+        views: coerceNullableMetric(currentOverrides.views),
+        likes: coerceNullableMetric(currentOverrides.likes),
+        shares: coerceNullableMetric(currentOverrides.shares),
+        comments: coerceNullableMetric(currentOverrides.comments),
+        updatedAt: new Date(),
+        updatedBy:
+          String(actor?.name || actor?.role || "super_admin").trim() ||
+          "super_admin",
+      };
+
+      for (const field of providedFields) {
+        nextOverrides[field] = parseMetricOverrideValue(payload[field], field);
+      }
+
+      const anyActiveOverride = METRIC_FIELDS.some(
+        (field) => nextOverrides[field] !== null
+      );
+      if (!anyActiveOverride) {
+        nextOverrides.updatedAt = null;
+        nextOverrides.updatedBy = null;
+      }
+
+      const updatedDoc = await EntryModel.findOneAndUpdate(
+        { _id: entryId, clientId, reportId },
+        { $set: { metricOverrides: nextOverrides } },
+        { returnDocument: "after", new: true }
+      );
+      if (!updatedDoc) {
+        throw httpError("Work entry not found for this report.", 404);
+      }
+
+      await ReportModel.updateOne(
+        { _id: reportId, clientId },
+        { $set: { updatedAt: new Date() } }
+      );
+
+      const plainUpdated = updatedDoc.toObject
+        ? updatedDoc.toObject()
+        : updatedDoc;
+      return formatAdminWorkEntry(plainUpdated);
+    },
+
+    async refreshWorkEntryMetrics(clientId, reportId, entryId) {
+      assertValidObjectId(clientId, "clientId");
+      assertValidObjectId(reportId, "reportId");
+      assertValidObjectId(entryId, "entryId");
+
+      const existing = await EntryModel.findOne({
+        _id: entryId,
+        clientId,
+        reportId,
+      }).lean();
+      if (!existing) {
+        throw httpError("Work entry not found for this report.", 404);
+      }
+
+      const result = await refreshSingleEntry(existing);
+      const report = await this.getReportById(clientId, reportId);
+      return { ...result, report };
+    },
+
+    async refreshEligibleReportMetrics(
+      clientId,
+      reportId,
+      {
+        category = "All",
+        entryIds = null,
+        limit = 25,
+        afterId = null,
+        onlyMissingViews = false,
+        waveDelayMs = 50,
+      } = {}
+    ) {
+      assertValidObjectId(clientId, "clientId");
+      assertValidObjectId(reportId, "reportId");
+      if (afterId !== null && afterId !== undefined && afterId !== "") {
+        assertValidObjectId(afterId, "afterId");
+      }
+
+      const reportExists = await ReportModel.findOne({
+        _id: reportId,
+        clientId,
+      }).lean();
+      if (!reportExists) {
+        throw httpError("Report not found for this client", 404);
+      }
+
+      const safeLimit = Math.min(
+        50,
+        Math.max(1, Number.parseInt(limit, 10) || 25)
+      );
+      const effectiveCategory =
+        category === "Static Post" ? "Static Post" : "Reel";
+      const baseScope = {
+        clientId,
+        reportId,
+        category: effectiveCategory,
+        ...(onlyMissingViews ? { $or: [{ views: null }, { views: 2019 }] } : {}),
+      };
+
+      let targetDocs = [];
+      let totalEligible = 0;
+      let hasMore = false;
+      let nextAfterId = null;
+
+      if (Array.isArray(entryIds) && entryIds.length > 0) {
+        const validIds = entryIds
+          .filter((id) => mongoose.Types.ObjectId.isValid(id))
+          .slice(0, 50);
+        if (validIds.length === 0) {
+          throw httpError("No valid work entry IDs provided for refresh.", 400);
+        }
+        targetDocs = await EntryModel.find({
+          _id: { $in: validIds },
+          clientId,
+          reportId,
+        })
+          .sort({ _id: 1 })
+          .lean();
+        totalEligible = targetDocs.length;
+      } else {
+        const pageFilter = afterId
+          ? { ...baseScope, _id: { $gt: new mongoose.Types.ObjectId(afterId) } }
+          : baseScope;
+
+        const [fetchedPool, totalCount] = await Promise.all([
+          EntryModel.find(pageFilter)
+            .sort({ _id: 1 })
+            .limit(safeLimit + 1)
+            .lean(),
+          EntryModel.countDocuments(baseScope),
+        ]);
+
+        totalEligible = totalCount;
+        hasMore = fetchedPool.length > safeLimit;
+        targetDocs = hasMore ? fetchedPool.slice(0, safeLimit) : fetchedPool;
+        nextAfterId =
+          hasMore && targetDocs.length > 0
+            ? String(targetDocs[targetDocs.length - 1]._id)
+            : null;
+      }
+
+      const CONCURRENCY = 5;
+      const results = new Array(targetDocs.length);
+      for (let start = 0; start < targetDocs.length; start += CONCURRENCY) {
+        const chunk = targetDocs.slice(start, start + CONCURRENCY);
+        const waveResults = await Promise.all(
+          chunk.map((doc) => refreshSingleEntry(doc))
+        );
+        for (let offset = 0; offset < waveResults.length; offset += 1) {
+          results[start + offset] = waveResults[offset];
+        }
+        if (waveDelayMs > 0 && start + CONCURRENCY < targetDocs.length) {
+          await new Promise((resolve) => setTimeout(resolve, waveDelayMs));
+        }
+      }
+
+      let updatedCount = 0;
+      let unavailableCount = 0;
+      let failedCount = 0;
+      const refreshedEntries = [];
+
+      for (const res of results) {
+        if (res.entry) refreshedEntries.push(res.entry);
+        if (!res.refreshed) {
+          failedCount += 1;
+        } else if (typeof res.entry?.views !== "number") {
+          unavailableCount += 1;
+        } else {
+          updatedCount += 1;
+        }
+      }
+
+      const [remainingEligible, report] = await Promise.all([
+        EntryModel.countDocuments({
+          clientId,
+          reportId,
+          category: "Reel",
+          $or: [{ views: null }, { views: 2019 }],
+        }),
+        this.getReportById(clientId, reportId),
+      ]);
+
+      return {
+        processed: results.length,
+        updatedCount,
+        unavailableCount,
+        failedCount,
+        totalEligible,
+        remainingEligible,
+        hasMore,
+        nextAfterId,
+        results: results.map((r) => ({
+          entryId: r.entry?.id,
+          postUrl: r.entry?.postUrl,
+          refreshed: r.refreshed,
+          updated: r.updated,
+          views: r.entry?.views ?? null,
+          likes: r.entry?.likes ?? null,
+          comments: r.entry?.comments ?? null,
+          shares: r.entry?.shares ?? null,
+          errorCode: r.errorCode || null,
+          message: r.message || null,
+        })),
+        entries: refreshedEntries,
+        report,
       };
     },
 
@@ -634,7 +1346,7 @@ export function createReportService(models = {}) {
         { category, dateFrom, dateTo, search }
       );
 
-      const [client, entriesResult, stats] = await Promise.all([
+      const [client, entriesResult, rawStats] = await Promise.all([
         ClientModel.findById(report.clientId).lean(),
         this.listWorkEntries(String(report.clientId), String(report._id), {
           page,
@@ -646,6 +1358,15 @@ export function createReportService(models = {}) {
         }),
         aggregateEntryStats(EntryModel, filteredScope),
       ]);
+
+      const isUnfiltered =
+        (!category || category === "All") &&
+        !dateFrom &&
+        !dateTo &&
+        !(search && String(search).trim());
+      const stats = isUnfiltered
+        ? resolveReportStatsWithOverrides(rawStats, report.metricOverrides).stats
+        : rawStats;
 
       // Strip internal database IDs and import metadata before returning public payload
       const publicEntries = entriesResult.entries.map((entry, idx) => ({
@@ -669,7 +1390,11 @@ export function createReportService(models = {}) {
         status: entry.status,
         metricStatus: entry.metricStatus || "unavailable",
         metricDetails: entry.metricDetails || {},
-        lastUpdatedAt: entry.lastUpdatedAt || entry.updatedAt || null,
+        lastUpdatedAt:
+          entry.metricOverrides?.updatedAt ||
+          entry.lastUpdatedAt ||
+          entry.updatedAt ||
+          null,
       }));
 
       return {

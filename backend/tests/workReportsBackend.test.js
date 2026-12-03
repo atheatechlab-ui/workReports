@@ -52,9 +52,14 @@ function createMemoryModel(name, uniqueKeys = []) {
       if ("$ne" in cond) {
         return docVal !== cond.$ne && String(docVal) !== String(cond.$ne);
       }
-      if ("$gte" in cond || "$lte" in cond) {
+      if ("$gte" in cond || "$lte" in cond || "$gt" in cond) {
         if ("$gte" in cond && !(docVal >= cond.$gte)) return false;
         if ("$lte" in cond && !(docVal <= cond.$lte)) return false;
+        if ("$gt" in cond) {
+          const lhs = docVal instanceof mongoose.Types.ObjectId ? String(docVal) : docVal;
+          const rhs = cond.$gt instanceof mongoose.Types.ObjectId ? String(cond.$gt) : cond.$gt;
+          if (!(lhs > rhs)) return false;
+        }
         return true;
       }
     }
@@ -342,6 +347,46 @@ function createMemoryModel(name, uniqueKeys = []) {
       return values;
     },
     async aggregate(pipeline) {
+      function evalAggPath(doc, expr) {
+        if (typeof expr !== "string" || !expr.startsWith("$")) return expr;
+        const parts = expr.slice(1).split(".");
+        let cur = doc;
+        for (const part of parts) {
+          if (cur == null || typeof cur !== "object") return null;
+          cur = cur[part];
+        }
+        return cur === undefined ? null : cur;
+      }
+      function evalAggExpr(doc, expr) {
+        if (expr === null || expr === undefined) return null;
+        if (typeof expr === "string") {
+          return expr.startsWith("$") ? evalAggPath(doc, expr) : expr;
+        }
+        if (typeof expr !== "object") return expr;
+        if (expr.$ifNull) {
+          const [primary, fallback] = expr.$ifNull;
+          const val = evalAggExpr(doc, primary);
+          return val !== null && val !== undefined
+            ? val
+            : evalAggExpr(doc, fallback);
+        }
+        if (expr.$eq) {
+          const [a, b] = expr.$eq;
+          return evalAggExpr(doc, a) === evalAggExpr(doc, b);
+        }
+        if (expr.$ne) {
+          const [a, b] = expr.$ne;
+          return evalAggExpr(doc, a) !== evalAggExpr(doc, b);
+        }
+        if (expr.$cond) {
+          const [cond, tVal, fVal] = expr.$cond;
+          return evalAggExpr(doc, cond)
+            ? evalAggExpr(doc, tVal)
+            : evalAggExpr(doc, fVal);
+        }
+        return expr;
+      }
+
       let current = [...docs];
       for (const stage of pipeline) {
         if (stage.$match) {
@@ -369,28 +414,9 @@ function createMemoryModel(name, uniqueKeys = []) {
               if (accKey === "_id") continue;
               if (expr.$sum === 1) {
                 row[accKey] = grp._items.length;
-              } else if (expr.$sum?.$cond) {
-                const [cond, tVal, fVal] = expr.$sum.$cond;
-                if (cond.$eq) {
-                  const [field, target] = cond.$eq;
-                  const fname = field.slice(1);
-                  row[accKey] = grp._items.reduce(
-                    (sum, item) => sum + (item[fname] === target ? tVal : fVal),
-                    0
-                  );
-                } else if (cond.$ne) {
-                  const [field, target] = cond.$ne;
-                  const fname = field.slice(1);
-                  row[accKey] = grp._items.reduce(
-                    (sum, item) => sum + ((item[fname] ?? null) !== target ? tVal : fVal),
-                    0
-                  );
-                }
-              } else if (expr.$sum?.$ifNull) {
-                const [field, fallback] = expr.$sum.$ifNull;
-                const fname = field.slice(1);
+              } else if (expr.$sum && typeof expr.$sum === "object") {
                 row[accKey] = grp._items.reduce(
-                  (sum, item) => sum + (item[fname] ?? fallback),
+                  (sum, item) => sum + Number(evalAggExpr(item, expr.$sum) ?? 0),
                   0
                 );
               }
@@ -2485,6 +2511,1293 @@ test("Instagram escaped display_url extraction, postUrl thumbnail proxy recovery
       `${baseUrl}/media/thumbnail?postUrl=${encodeURIComponent("https://evil.example.com/post")}`
     );
     assert.equal(blocked.status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Instagram Step 2 fallback recovers omitted comments/views, Facebook extracts i18n_share_count, and Super Admin metric overrides preserve originals everywhere", async () => {
+  // 1. MetaApiService extraction fixes: Step 2 runs when comments or Reel views are missing
+  const partialEmbedMeta = new MetaApiService({
+    publicHttpClient: {
+      async get(url) {
+        if (url.includes("/p/StaticMissingComm/embed/captioned/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>"username":"brand_ig","like_count":3</script>
+              <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/cover.jpg" />
+              <div class="Caption">Launch static creative</div>
+            </html>`,
+          };
+        }
+        if (url.includes("/p/StaticMissingComm/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <meta property="og:description" content="3 likes, 0 comments - brand_ig on November 12, 2026: &quot;Launch static creative&quot;." />
+            </html>`,
+          };
+        }
+        if (url.includes("/reel/ReelPartial1/embed/captioned/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>"username":"reel_ig","like_count":42,"comment_count":5</script>
+              <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/reel.jpg" />
+              <div class="Caption">Reel launch</div>
+            </html>`,
+          };
+        }
+        if (url.includes("/reel/ReelPartial1/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>"video_view_count":9800,"like_count":42,"comment_count":5</script>
+            </html>`,
+          };
+        }
+        if (url.includes("facebook.com/share/p/FbShareTest/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>"reaction_count":{"count":110},"comment_count":{"total_count":14},"i18n_share_count":"27","owner":{"name":"Acme FB"}</script>
+            </html>`,
+          };
+        }
+        return { status: 404, data: "" };
+      },
+    },
+  });
+
+  const igStatic = await partialEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/p/StaticMissingComm/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(igStatic.likes, 3);
+  assert.equal(
+    igStatic.comments,
+    0,
+    "Step 2 og:description must capture genuine 0 comments even when Step 1 returned likes"
+  );
+  assert.equal(igStatic.views, null);
+
+  const igReel = await partialEmbedMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/reel/ReelPartial1/",
+    inferredCategory: "Reel",
+  });
+  assert.equal(igReel.views, 9800);
+  assert.equal(igReel.likes, 42);
+  assert.equal(igReel.comments, 5);
+
+  const fbPost = await partialEmbedMeta.fetchFacebookPublic({
+    postUrl: "https://www.facebook.com/share/p/FbShareTest/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(fbPost.likes, 110);
+  assert.equal(fbPost.comments, 14);
+  assert.equal(fbPost.shares, 27);
+  assert.equal(fbPost.views, null);
+
+  // 2. Super Admin Metric Override API + original preservation + effective totals + public client report
+  const env = createTestEnvironment();
+  const client = await env.reportService.createClient({ name: "Metrics Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Metrics Verification Report",
+    status: "Published",
+  });
+
+  const reelEntry = await env.models.WorkEntry.create({
+    clientId: new mongoose.Types.ObjectId(client.id),
+    reportId: new mongoose.Types.ObjectId(report.id),
+    postUrl: "https://www.instagram.com/reel/ReelMetric1/",
+    normalizedUrl: "https://instagram.com/reel/ReelMetric1",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Instagram Reel #1",
+    date: "2026-12-03",
+    views: 1500,
+    likes: 120,
+    comments: 15,
+    shares: null,
+    metricStatus: "verified",
+    status: "Published",
+  });
+
+  const staticEntry = await env.models.WorkEntry.create({
+    clientId: new mongoose.Types.ObjectId(client.id),
+    reportId: new mongoose.Types.ObjectId(report.id),
+    postUrl: "https://www.facebook.com/share/p/FbStaticMetric1/",
+    normalizedUrl: "https://facebook.com/share/p/FbStaticMetric1",
+    platform: "Facebook",
+    category: "Static Post",
+    deliverable: "Facebook Static #1",
+    date: "2026-12-02",
+    views: null,
+    likes: 80,
+    comments: 10,
+    shares: 5,
+    metricStatus: "partial",
+    status: "Published",
+  });
+
+  const app = createApp({
+    reportService: env.reportService,
+    importService: createImportService({}),
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  const patchUrl = `${baseUrl}/clients/${client.id}/reports/${report.id}/entries/${reelEntry._id}/metrics`;
+
+  try {
+    // Unauthorized / non-super-admin / preview token must be rejected with 403
+    const noRoleRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ views: 5000 }),
+    });
+    assert.equal(noRoleRes.status, 403);
+
+    const wrongRoleRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "viewer",
+      },
+      body: JSON.stringify({ views: 5000 }),
+    });
+    assert.equal(wrongRoleRes.status, 403);
+
+    const previewTokenRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+        "x-preview-token": report.publicToken,
+      },
+      body: JSON.stringify({ views: 5000 }),
+    });
+    assert.equal(previewTokenRes.status, 403);
+
+    // Invalid inputs must return 400
+    const negRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ views: -10 }),
+    });
+    assert.equal(negRes.status, 400);
+
+    const floatRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ likes: 12.5 }),
+    });
+    assert.equal(floatRes.status, 400);
+
+    // Partial update: ONLY Views edited -> Likes, Comments, Shares stay untouched
+    const editViewsRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+        "x-admin-actor": "qa_super_admin",
+      },
+      body: JSON.stringify({ views: 5000 }),
+    });
+    assert.equal(editViewsRes.status, 200);
+    const editViewsJson = await editViewsRes.json();
+    assert.equal(editViewsJson.entry.views, 5000);
+    assert.equal(editViewsJson.entry.likes, 120);
+    assert.equal(editViewsJson.entry.comments, 15);
+    assert.equal(editViewsJson.entry.shares, null);
+    assert.equal(editViewsJson.entry.originalMetrics.views, 1500);
+
+    // Confirm raw DB WorkEntry original fields are completely intact
+    const rawReelDoc = await env.models.WorkEntry.findById(reelEntry._id).lean();
+    assert.equal(rawReelDoc.views, 1500);
+    assert.equal(rawReelDoc.likes, 120);
+    assert.equal(rawReelDoc.comments, 15);
+    assert.equal(rawReelDoc.shares, null);
+    assert.equal(rawReelDoc.metricOverrides.views, 5000);
+    assert.equal(rawReelDoc.metricOverrides.likes, null);
+
+    // Set Static Post shares=0 (must remain 0, not null) and Reel comments=0
+    const editZeroRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ comments: 0, shares: 9 }),
+    });
+    assert.equal(editZeroRes.status, 200);
+
+    const staticPatchRes = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/entries/${staticEntry._id}/metrics`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "x-admin-role": "super_admin",
+        },
+        body: JSON.stringify({ likes: 300, shares: 0 }),
+      }
+    );
+    assert.equal(staticPatchRes.status, 200);
+
+    // Verify public client report & stats reflect effective metrics and hide admin metadata
+    const pubRes = await fetch(`${baseUrl}/client-reports/${report.publicToken}`);
+    assert.equal(pubRes.status, 200);
+    const pubData = await pubRes.json();
+    const pubReel = pubData.entries.find((e) => e.category === "Reel");
+    const pubStatic = pubData.entries.find((e) => e.category === "Static Post");
+
+    assert.equal(pubReel.views, 5000);
+    assert.equal(pubReel.likes, 120);
+    assert.equal(pubReel.comments, 0);
+    assert.equal(pubReel.shares, 9);
+    assert.equal(pubReel.metricOverrides, undefined);
+    assert.equal(pubReel.originalMetrics, undefined);
+
+    assert.equal(pubStatic.views, null);
+    assert.equal(pubStatic.likes, 300);
+    assert.equal(pubStatic.comments, 10);
+    assert.equal(pubStatic.shares, 0);
+
+    // Totals: views = 5000 + null = 5000, likes = 120 + 300 = 420, comments = 0 + 10 = 10, shares = 9 + 0 = 9
+    assert.equal(pubData.stats.totalViews, 5000);
+    assert.equal(pubData.stats.totalLikes, 420);
+    assert.equal(pubData.stats.totalComments, 10);
+    assert.equal(pubData.stats.totalShares, 9);
+
+    // Admin CSV reflects effective metrics
+    const adminCsvRes = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/entries/export`
+    );
+    const adminCsv = await adminCsvRes.text();
+    assert.match(adminCsv, /Instagram Reel #1.*5000/);
+
+    // Clear overrides on Reel -> restores original imported values (views=1500, comments=15, shares=null)
+    const restoreRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ views: null, comments: null, shares: null }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoredJson = await restoreRes.json();
+    assert.equal(restoredJson.entry.views, 1500);
+    assert.equal(restoredJson.entry.comments, 15);
+    assert.equal(restoredJson.entry.shares, null);
+
+    const pubAfterRestore = await (
+      await fetch(`${baseUrl}/client-reports/${report.publicToken}`)
+    ).json();
+    assert.equal(pubAfterRestore.stats.totalViews, 1500);
+    assert.equal(pubAfterRestore.stats.totalComments, 25);
+    assert.equal(pubAfterRestore.stats.totalShares, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Regression: Instagram null-view caption digits (2019), Static/Carousel classification, FB Watch feed rejection, and FB target-scoped reactions/plays", async () => {
+  const regressionMeta = new MetaApiService({
+    publicHttpClient: {
+      async get(url) {
+        // 1. IG Reel with video_view_count:null and caption containing \u2019 (2019) and "10 likes" text
+        if (url.includes("/reel/NullViews2019/embed/captioned/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>{"video_duration":248.8,"video_view_count":null,"accessibility_caption":null,"edge_media_to_caption":{"edges":[{"node":{"text":"Jio Platforms\\u2019 debut got 500 likes in 10 comments"}}]},"edge_media_to_comment":{"count":0},"edge_liked_by":{"count":0},"product_type":"clips"}</script>
+            </html>`,
+          };
+        }
+        if (url.includes("/reel/NullViews2019/")) {
+          return {
+            status: 200,
+            data: `<html><meta property="og:description" content="ka_22 on October 29, 2026: &quot;Jio Platforms&#x2019; debut got 500 likes&quot;." /></html>`,
+          };
+        }
+
+        // 2. IG /p/ Carousel Static Post with child is_video:true AND canonical shell containing "video_duration"
+        if (url.includes("/p/StaticCarousel1/embed/captioned/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>{"__typename":"GraphSidecar","is_video":true,"edge_liked_by":{"count":120},"edge_media_to_comment":{"count":null},"edge_sidecar_to_children":{"edges":[{"node":{"is_video":true}}]}}</script>
+              <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/car.jpg" />
+            </html>`,
+          };
+        }
+        if (url.includes("/p/StaticCarousel1/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script>{"video_duration":30,"product_type":"clips"}</script>
+              <meta property="og:description" content="120 likes, 4 comments - pinkvilla on October 28, 2026: &quot;Check 999 likes in caption&quot;." />
+            </html>`,
+          };
+        }
+
+        // 3. Facebook Watch "Popular videos" generic shell for unavailable video ID
+        if (url.includes("facebook.com/1010365735499696/videos/1374989681165656")) {
+          return {
+            status: 200,
+            data: `<html>
+              <title>Video</title>
+              <script>"title":"Popular videos","play_count":36984588,"reaction_count":{"count":657192}</script>
+            </html>`,
+          };
+        }
+
+        // 4. Facebook Reel multi-node video_id (first has video_view_count:3, second has play_count:34) + Related videos reaction noise (count:7)
+        if (url.includes("facebook.com/reel/991786516567039")) {
+          return {
+            status: 200,
+            data: `<html>
+              <meta property="og:url" content="https://www.facebook.com/reel/991786516567039/" />
+              <meta property="og:title" content="Jio IPO | BrandFB" />
+              <script>
+                {"id":"991786516567039","video_view_count":3}
+                {"i18n_reaction_count":"7","reaction_count":{"count":7},"viewer_actor":null,"comment_count_reduced":"0"}
+                {"id":"991786516567039"},"video_view_count":3,"play_count":34,"is_play_count_supported":true,"id":"ZmVlZGJhY2s6OTkxNzg2"
+                {"feedback":{"id":"ZmVlZGJhY2s6OTkxNzg2"},"i18n_reaction_count":"159","reaction_count":{"count":159,"is_empty":false},"total_comment_count":2}
+              </script>
+            </html>`,
+          };
+        }
+
+        // 5. Facebook og:description prefix with abbreviated views + exact integer likes + noisy caption
+        if (url.includes("facebook.com/BrandFB/posts/888777666")) {
+          return {
+            status: 200,
+            data: `<html>
+              <meta property="og:url" content="https://www.facebook.com/BrandFB/posts/888777666/" />
+              <meta property="og:title" content="BrandFB Post | BrandFB" />
+              <meta property="og:description" content="1.2K views, 45 likes, 6 comments, 2 shares - Win 9999 likes and 500 shares today!" />
+            </html>`,
+          };
+        }
+
+        return { status: 404, data: "" };
+      },
+    },
+  });
+
+  // Assert 1: null video_view_count stays null (never 2019 from \u2019 or 500 from caption)
+  const nullReel = await regressionMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/reel/NullViews2019/",
+    inferredCategory: "Reel",
+  });
+  assert.equal(nullReel.category, "Reel");
+  assert.equal(nullReel.views, null, "Must never parse \\u2019 (2019) from caption when video_view_count is null");
+  assert.equal(nullReel.likes, 0);
+  assert.equal(nullReel.comments, 0);
+
+  // Assert 2: /p/ Carousel Static Post keeps Static Post category & recovers comments from header only (not 999 from caption)
+  const staticCarousel = await regressionMeta.fetchInstagramPublic({
+    postUrl: "https://www.instagram.com/p/StaticCarousel1/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(staticCarousel.category, "Static Post");
+  assert.equal(staticCarousel.views, null);
+  assert.equal(staticCarousel.likes, 120);
+  assert.equal(staticCarousel.comments, 4);
+
+  // Assert 3: Facebook Watch generic shell rejects with FB_POST_UNAVAILABLE
+  await assert.rejects(
+    () =>
+      regressionMeta.fetchFacebookPublic({
+        postUrl: "https://www.facebook.com/1010365735499696/videos/1374989681165656/",
+        inferredCategory: "Reel",
+      }),
+    (err) => err.code === "FB_POST_UNAVAILABLE"
+  );
+
+  // Assert 4: Facebook Reel prefers play_count:34 over earlier video_view_count:3 node & main is_empty reaction_count:159 over Related count:7
+  const fbScopedReel = await regressionMeta.fetchFacebookPublic({
+    postUrl: "https://www.facebook.com/reel/991786516567039/",
+    inferredCategory: "Reel",
+  });
+  assert.equal(fbScopedReel.views, 34);
+  assert.equal(fbScopedReel.likes, 159);
+  assert.equal(fbScopedReel.comments, 2);
+  assert.equal(fbScopedReel.shares, null);
+
+  // Assert 5: Facebook og:description header parses exact integers while ignoring 1.2K and caption noise
+  const fbOgPost = await regressionMeta.fetchFacebookPublic({
+    postUrl: "https://www.facebook.com/BrandFB/posts/888777666/",
+    inferredCategory: "Static Post",
+  });
+  assert.equal(fbOgPost.views, null);
+  assert.equal(fbOgPost.likes, 45);
+  assert.equal(fbOgPost.comments, 6);
+  assert.equal(fbOgPost.shares, 2);
+});
+
+test("Backfill safety rules: dry-run never writes DB, metricOverrides and identity fields are preserved, unavailable Watch records clear to null, failed fetches keep existing data, and effective totals update", async () => {
+  const { runHistoricalMetricsBackfill } = await import(
+    "../scripts/backfillJioIpoMetrics.mjs"
+  );
+  const env = createTestEnvironment();
+  const { Client, Report, WorkEntry } = env.models;
+
+  const client = await env.reportService.createClient({ name: "Backfill Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Backfill Safety Report",
+    status: "Published",
+  });
+
+  const cid = new mongoose.Types.ObjectId(client.id);
+  const rid = new mongoose.Types.ObjectId(report.id);
+
+  // 1. FB "Popular videos" unavailable record -> Watch metrics cleared to null
+  const popEntry = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.facebook.com/106031995050754/videos/990109157470423",
+    normalizedUrl: "https://facebook.com/106031995050754/videos/990109157470423/",
+    platform: "Facebook",
+    category: "Reel",
+    deliverable: "Popular videos",
+    caption: "Popular videos",
+    pagePostId: "990109157470423",
+    date: "2026-12-02",
+    views: 3558194,
+    likes: 545890,
+    comments: null,
+    shares: null,
+    status: "Published",
+  });
+
+  // 2. IG 2019 Reel WITH active manual metricOverrides.views = 5000 -> original resets to null, override (5000) stays intact!
+  const ig2019WithOverride = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/DfEgP5di4Lb/",
+    normalizedUrl: "https://instagram.com/reel/DfEgP5di4Lb/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "IG 2019 Reel",
+    date: "2026-12-02",
+    views: 2019,
+    likes: 0,
+    comments: 0,
+    shares: null,
+    metricOverrides: {
+      views: 5000,
+      likes: null,
+      shares: null,
+      comments: null,
+      updatedAt: new Date(),
+      updatedBy: "super_admin",
+    },
+    status: "Published",
+  });
+
+  // 3. IG 2019 Reel that now returns real video_view_count: 888 AND whose live fetch has no override
+  const ig2019Exposed = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/Exposed888/",
+    normalizedUrl: "https://instagram.com/reel/Exposed888/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "IG Exposed Reel",
+    date: "2026-12-02",
+    views: 2019,
+    likes: 4,
+    comments: 1,
+    shares: null,
+    status: "Published",
+  });
+
+  // 4. FB "Related videos" + likes: 7 -> real target play_count: 298, likes: 159, real caption
+  const fbRel = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.facebook.com/791909800676074/videos/1684862273071990",
+    normalizedUrl: "https://facebook.com/791909800676074/videos/1684862273071990/",
+    platform: "Facebook",
+    category: "Reel",
+    deliverable: "Related videos",
+    caption: "Related videos",
+    pagePostId: "1684862273071990",
+    date: "2026-12-02",
+    views: 298,
+    likes: 7,
+    comments: 0,
+    shares: null,
+    status: "Published",
+  });
+
+  // 5. IG Static Post with comments: null -> recovers 12 comments while preserving Static Post + views: null
+  const igStatic = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/p/StaticRecov1/",
+    normalizedUrl: "https://instagram.com/p/StaticRecov1/",
+    platform: "Instagram",
+    category: "Static Post",
+    deliverable: "IG Static Recov",
+    date: "2026-12-02",
+    views: null,
+    likes: 25,
+    comments: null,
+    shares: null,
+    status: "Published",
+  });
+
+  // 6. FB Reel with likes: 7 where live fetch fails with 429/transient -> must preserve existing values untouched!
+  const fbTransientFail = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.facebook.com/791909800676074/videos/7777777777/",
+    normalizedUrl: "https://facebook.com/791909800676074/videos/7777777777/",
+    platform: "Facebook",
+    category: "Reel",
+    deliverable: "FB Restricted Reel",
+    date: "2026-12-02",
+    views: 400,
+    likes: 7,
+    comments: 2,
+    shares: null,
+    status: "Published",
+  });
+
+  const mockFetcher = {
+    async fetchPostMetrics({ normalizedUrl }) {
+      if (normalizedUrl.includes("990109157470423")) {
+        const err = new Error("Watch shell unavailable");
+        err.code = "FB_POST_UNAVAILABLE";
+        err.retryable = false;
+        throw err;
+      }
+      if (normalizedUrl.includes("DfEgP5di4Lb")) {
+        return {
+          category: "Reel",
+          views: null,
+          likes: 0,
+          comments: 0,
+          shares: null,
+          caption: "Real IG caption",
+          dataSource: "Instagram Public Live Data",
+          metricStatus: "partial",
+          metricDetails: {},
+        };
+      }
+      if (normalizedUrl.includes("Exposed888")) {
+        return {
+          category: "Reel",
+          views: 888,
+          likes: 4,
+          comments: 1,
+          shares: null,
+          caption: "Exposed reel",
+          dataSource: "Instagram Public Live Data",
+          metricStatus: "verified",
+          metricDetails: {},
+        };
+      }
+      if (normalizedUrl.includes("1684862273071990")) {
+        return {
+          category: "Reel",
+          views: 298,
+          likes: 159,
+          comments: 0,
+          shares: null,
+          caption: "Actual Jio IPO caption",
+          deliverable: "Actual Jio IPO caption",
+          dataSource: "Facebook Public Live Data",
+          metricStatus: "verified",
+          metricDetails: {},
+        };
+      }
+      if (normalizedUrl.includes("StaticRecov1")) {
+        return {
+          // Even if fetcher returned Reel or views: 55, backfill preserves Static Post & views: null
+          category: "Reel",
+          views: 55,
+          likes: 25,
+          comments: 12,
+          shares: null,
+          dataSource: "Instagram Public Live Data",
+          metricStatus: "verified",
+          metricDetails: {},
+        };
+      }
+      if (normalizedUrl.includes("7777777777")) {
+        const err = new Error("Rate limited");
+        err.code = "HTTP_429";
+        err.retryable = true;
+        throw err;
+      }
+      throw new Error(`Unexpected URL: ${normalizedUrl}`);
+    },
+  };
+
+  // A. DRY RUN must NEVER modify MongoDB records
+  const drySummary = await runHistoricalMetricsBackfill({
+    reportId: report.id,
+    apply: false,
+    concurrency: 2,
+    models: { WorkEntry, Report },
+    metaApiService: mockFetcher,
+    logger: null,
+  });
+
+  assert.equal(drySummary.mode, "DRY_RUN");
+  assert.equal(drySummary.totalsSummary.appliedWrites, 0);
+  assert.equal(drySummary.totalsSummary.recordsToModify, 5);
+  assert.equal(drySummary.totalsSummary.failedOrRestricted, 1);
+
+  const popAfterDry = await WorkEntry.findById(popEntry._id).lean();
+  assert.equal(popAfterDry.views, 3558194, "Dry-run must leave DB untouched");
+  assert.equal(popAfterDry.likes, 545890, "Dry-run must leave DB untouched");
+
+  // Effective totals before: 3558194 + 5000 (override!) + 2019 + 298 + 0 + 400 = 3,565,911
+  assert.equal(drySummary.effectiveTotals.before.views, 3565911);
+  // Expected after: 0 (cleared null) + 5000 (override kept!) + 888 + 298 + 0 + 400 = 6,586
+  assert.equal(drySummary.effectiveTotals.expectedAfter.views, 6586);
+
+  // B. APPLY applies corrections cleanly while preserving metricOverrides, identity fields, and failed entries
+  const applySummary = await runHistoricalMetricsBackfill({
+    reportId: report.id,
+    apply: true,
+    concurrency: 2,
+    models: { WorkEntry, Report },
+    metaApiService: mockFetcher,
+    logger: null,
+  });
+
+  assert.equal(applySummary.mode, "APPLY");
+  assert.equal(applySummary.totalsSummary.appliedWrites, 5);
+
+  const countAll = await WorkEntry.countDocuments({ reportId: rid });
+  assert.equal(countAll, 6, "No WorkEntry records deleted or duplicated");
+
+  const popAfterApply = await WorkEntry.findById(popEntry._id).lean();
+  assert.equal(popAfterApply.views, null);
+  assert.equal(popAfterApply.likes, null);
+  assert.equal(popAfterApply.caption, "");
+  assert.equal(popAfterApply.metricStatus, "unavailable");
+
+  const igOverAfter = await WorkEntry.findById(ig2019WithOverride._id).lean();
+  assert.equal(igOverAfter.views, null, "Original 2019 views reset to null");
+  assert.equal(igOverAfter.metricOverrides.views, 5000, "Manual override MUST remain intact");
+  assert.equal(igOverAfter.postUrl, "https://www.instagram.com/reel/DfEgP5di4Lb/");
+  assert.equal(igOverAfter.normalizedUrl, "https://instagram.com/reel/DfEgP5di4Lb/");
+
+  const igExposedAfter = await WorkEntry.findById(ig2019Exposed._id).lean();
+  assert.equal(igExposedAfter.views, 888);
+
+  const fbRelAfter = await WorkEntry.findById(fbRel._id).lean();
+  assert.equal(fbRelAfter.views, 298);
+  assert.equal(fbRelAfter.likes, 159);
+  assert.equal(fbRelAfter.caption, "Actual Jio IPO caption");
+
+  const igStaticAfter = await WorkEntry.findById(igStatic._id).lean();
+  assert.equal(igStaticAfter.category, "Static Post", "Category must never flip to Reel");
+  assert.equal(igStaticAfter.views, null, "Static Post views must stay null");
+  assert.equal(igStaticAfter.comments, 12);
+
+  const fbFailAfter = await WorkEntry.findById(fbTransientFail._id).lean();
+  assert.equal(fbFailAfter.views, 400, "Failed live extraction must preserve existing metrics");
+  assert.equal(fbFailAfter.likes, 7);
+
+  // C. Verify admin report totals, public client report totals, and CSV exports all reflect effective values
+  const adminReport = await env.reportService.getReportById(client.id, report.id);
+  assert.equal(adminReport.stats.totalViews, 6586);
+  assert.equal(adminReport.stats.totalLikes, 195); // null + 0 + 4 + 159 + 25 + 7 = 195
+  assert.equal(adminReport.stats.totalComments, 15); // null + 0 + 1 + 0 + 12 + 2 = 15
+
+  const publicReport = await env.reportService.getPublicReportByToken(report.publicToken);
+  assert.equal(publicReport.stats.totalViews, 6586);
+  assert.equal(publicReport.stats.totalLikes, 195);
+  assert.equal(publicReport.stats.totalComments, 15);
+
+  const { csv } = await env.reportService.exportPublicReportCsv(report.publicToken);
+  assert.match(csv, /IG 2019 Reel.*5000/);
+});
+
+test("Report-level aggregate metricOverrides (Edit Totals) persist separately, update admin & client summaries without touching WorkEntries, enforce Super Admin auth, and restore calculated totals", async () => {
+  const { Report } = await import("../src/models/Report.js");
+  const schemaCheck = new Report({
+    clientId: new mongoose.Types.ObjectId(),
+    title: "Schema Totals Check",
+    periodStart: new Date("2026-12-01"),
+    periodEnd: new Date("2026-12-31"),
+    publicToken: "wr_tok_schema_check_1",
+    metricOverrides: { totalViews: 100000, totalLikes: 0, updatedBy: "super_admin" },
+  });
+  assert.equal(schemaCheck.validateSync(), undefined);
+
+  const env = createTestEnvironment();
+  const { WorkEntry } = env.models;
+
+  const client = await env.reportService.createClient({ name: "Totals Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Totals Override Report",
+    status: "Published",
+  });
+
+  const cid = new mongoose.Types.ObjectId(client.id);
+  const rid = new mongoose.Types.ObjectId(report.id);
+
+  const entryA = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/TotReel1/",
+    normalizedUrl: "https://instagram.com/reel/TotReel1/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Tot Reel 1",
+    date: "2026-12-03",
+    views: 1000,
+    likes: 100,
+    comments: 10,
+    shares: null,
+    status: "Published",
+  });
+
+  const entryB = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.facebook.com/page/posts/222/",
+    normalizedUrl: "https://facebook.com/page/posts/222/",
+    platform: "Facebook",
+    category: "Static Post",
+    deliverable: "Tot FB 2",
+    date: "2026-12-02",
+    views: null,
+    likes: 50,
+    comments: 5,
+    shares: 3,
+    status: "Published",
+  });
+
+  const app = createApp({
+    reportService: env.reportService,
+    importService: createImportService({}),
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  const patchTotalsUrl = `${baseUrl}/clients/${client.id}/reports/${report.id}/totals`;
+
+  try {
+    // 1. Auth & validation checks
+    const unauth = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ totalViews: 9999 }),
+    });
+    assert.equal(unauth.status, 403);
+
+    const previewReq = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+        "x-preview-token": report.publicToken,
+      },
+      body: JSON.stringify({ totalViews: 9999 }),
+    });
+    assert.equal(previewReq.status, 403);
+
+    const invalidNeg = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ totalViews: -5 }),
+    });
+    assert.equal(invalidNeg.status, 400);
+
+    // 2. Edit only totalViews -> totalLikes/totalComments/totalShares stay equal to calculated totals
+    const editRes = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+        "x-admin-actor": "qa_super_admin",
+      },
+      body: JSON.stringify({ totalViews: 250000 }),
+    });
+    assert.equal(editRes.status, 200);
+    const editJson = await editRes.json();
+
+    assert.equal(editJson.report.stats.totalViews, 250000);
+    assert.equal(editJson.report.calculatedStats.totalViews, 1000);
+    assert.equal(editJson.report.stats.totalLikes, 150);
+    assert.equal(editJson.report.stats.totalComments, 15);
+    assert.equal(editJson.report.stats.totalShares, 3);
+    assert.equal(editJson.report.metricOverrides.totalViews, 250000);
+    assert.equal(editJson.report.metricOverrides.totalLikes, null);
+
+    // Verify zero override works cleanly (totalComments: 0)
+    const zeroRes = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ totalComments: 0 }),
+    });
+    assert.equal(zeroRes.status, 200);
+
+    // 3. Re-read admin report & public client report after refresh
+    const adminReloaded = await (
+      await fetch(`${baseUrl}/clients/${client.id}/reports/${report.id}`)
+    ).json();
+    assert.equal(adminReloaded.report.stats.totalViews, 250000);
+    assert.equal(adminReloaded.report.stats.totalComments, 0);
+    assert.equal(adminReloaded.report.calculatedStats.totalViews, 1000);
+    assert.equal(adminReloaded.report.calculatedStats.totalComments, 15);
+
+    const publicRes = await (
+      await fetch(`${baseUrl}/client-reports/${report.publicToken}`)
+    ).json();
+    assert.equal(publicRes.stats.totalViews, 250000);
+    assert.equal(publicRes.stats.totalLikes, 150);
+    assert.equal(publicRes.stats.totalComments, 0);
+    assert.equal(publicRes.stats.totalShares, 3);
+    assert.equal(publicRes.report.metricOverrides, undefined);
+    assert.equal(publicRes.report.calculatedStats, undefined);
+
+    // 4. Individual WorkEntry records & CSV deliverable values remain completely untouched
+    const rawA = await WorkEntry.findById(entryA._id).lean();
+    const rawB = await WorkEntry.findById(entryB._id).lean();
+    assert.equal(rawA.views, 1000);
+    assert.equal(rawA.likes, 100);
+    assert.equal(rawB.likes, 50);
+
+    const pubCsv = await (
+      await fetch(`${baseUrl}/client-reports/${report.publicToken}/export`)
+    ).text();
+    assert.match(pubCsv, /Tot Reel 1.*1000,100/);
+
+    // 5. Restore Original resets calculated totals everywhere
+    const restoreRes = await fetch(patchTotalsUrl, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({ totalViews: null, totalComments: null }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreJson = await restoreRes.json();
+    assert.equal(restoreJson.report.stats.totalViews, 1000);
+    assert.equal(restoreJson.report.stats.totalComments, 15);
+    assert.equal(restoreJson.report.metricOverrides.totalViews, null);
+
+    const pubAfterRestore = await (
+      await fetch(`${baseUrl}/client-reports/${report.publicToken}`)
+    ).json();
+    assert.equal(pubAfterRestore.stats.totalViews, 1000);
+    assert.equal(pubAfterRestore.stats.totalComments, 15);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("POST entry & batch refresh endpoints update live metrics cleanly, preserve WorkEntry and Report overrides, reject non-Super-Admin callers, and never overwrite valid metrics on failure", async () => {
+  const { createReportService } = await import("../src/services/reportService.js");
+  const { Client } = await import("../src/models/Client.js");
+  const { Report } = await import("../src/models/Report.js");
+  const { ClientPreviewToken } = await import("../src/models/ClientPreviewToken.js");
+
+  const env = createTestEnvironment();
+  const { WorkEntry } = env.models;
+
+  const stubMetaApiService = {
+    async fetchPostMetrics({ normalizedUrl, inferredCategory, pageName, pagePostId }) {
+      const now = new Date("2026-12-03T12:00:00Z");
+      if (normalizedUrl.includes("ReelGain")) {
+        return {
+          deliverable: "Refreshed IG Reel",
+          caption: "Real reel caption",
+          thumbnail: "https://cdn.example.com/reel_gain.jpg",
+          category: "Reel",
+          pagePostId: pagePostId || "ReelGain",
+          page: "@creator_real",
+          views: 12450,
+          likes: 340,
+          shares: null,
+          comments: 18,
+          metricStatus: "verified",
+          metricDetails: {
+            views: { status: "verified", reason: "" },
+            likes: { status: "verified", reason: "" },
+            shares: { status: "unavailable", reason: "Not shared publicly" },
+            comments: { status: "verified", reason: "" },
+          },
+          dataSource: "Instagram Public Live Data",
+          fetchedAt: now,
+          lastUpdatedAt: now,
+        };
+      }
+      if (normalizedUrl.includes("Reel2019")) {
+        return {
+          deliverable: "Embed Unavail Reel",
+          caption: "Real embed null caption",
+          thumbnail: "",
+          category: "Reel",
+          pagePostId: "Reel2019",
+          page: "@creator_2019",
+          views: null,
+          likes: 95,
+          shares: null,
+          comments: 4,
+          metricStatus: "partial",
+          metricDetails: {
+            views: { status: "unavailable", reason: "Video view count unavailable." },
+            likes: { status: "verified", reason: "" },
+            shares: { status: "unavailable", reason: "Not shared publicly" },
+            comments: { status: "verified", reason: "" },
+          },
+          dataSource: "Instagram Public Live Data",
+          fetchedAt: now,
+          lastUpdatedAt: now,
+        };
+      }
+      if (normalizedUrl.includes("ReelFailKeep")) {
+        const err = new Error("Rate limited by upstream");
+        err.code = "HTTP_429";
+        throw err;
+      }
+      if (normalizedUrl.includes("StaticPost1")) {
+        return {
+          deliverable: "Static Carousel",
+          caption: "Static caption updated",
+          thumbnail: "",
+          category: "Static Post",
+          pagePostId: "StaticPost1",
+          page: "@static_creator",
+          views: null,
+          likes: 210,
+          shares: null,
+          comments: 12,
+          metricStatus: "verified",
+          metricDetails: {
+            views: { status: "not_applicable", reason: "Static post has no views." },
+            likes: { status: "verified", reason: "" },
+            shares: { status: "unavailable", reason: "Unavailable" },
+            comments: { status: "verified", reason: "" },
+          },
+          dataSource: "Instagram Public Live Data",
+          fetchedAt: now,
+          lastUpdatedAt: now,
+        };
+      }
+      if (normalizedUrl.includes("StaticVideoWithViews")) {
+        return {
+          deliverable: "Static Video With Views",
+          caption: "Genuine static video views",
+          thumbnail: "",
+          category: "Static Post",
+          pagePostId: "StaticVideoWithViews",
+          page: "@static_video_creator",
+          views: 520,
+          likes: 40,
+          shares: 2,
+          comments: 3,
+          metricStatus: "verified",
+          metricDetails: {
+            views: { status: "verified", reason: "" },
+            likes: { status: "verified", reason: "" },
+            shares: { status: "verified", reason: "" },
+            comments: { status: "verified", reason: "" },
+          },
+          dataSource: "Facebook Public Live Data",
+          fetchedAt: now,
+          lastUpdatedAt: now,
+        };
+      }
+      const bulkNumMatch = normalizedUrl.match(/BulkReel(\d+)/);
+      return {
+        deliverable: "Default",
+        caption: "",
+        thumbnail: "",
+        category: inferredCategory,
+        pagePostId: pagePostId || "def",
+        page: pageName || "@creator",
+        views: bulkNumMatch ? 1000 + Number(bulkNumMatch[1]) : 100,
+        likes: 999,
+        shares: null,
+        comments: 99,
+        metricStatus: "verified",
+        metricDetails: {
+          views: { status: "verified", reason: "" },
+        },
+        dataSource: normalizedUrl.includes("facebook.com")
+          ? "Facebook Public Live Data"
+          : "Instagram Public Live Data",
+        fetchedAt: now,
+        lastUpdatedAt: now,
+      };
+    },
+  };
+
+  const refreshSvc = createReportService({
+    Client: env.models.Client || Client,
+    Report: env.models.Report || Report,
+    ClientPreviewToken: env.models.ClientPreviewToken || ClientPreviewToken,
+    WorkEntry,
+    metaApiService: stubMetaApiService,
+  });
+
+  const client = await refreshSvc.createClient({ name: "Refresh Client" });
+  const report = await refreshSvc.createReport(client.id, {
+    title: "Refresh Verification Report",
+    status: "Published",
+  });
+  await refreshSvc.updateReportTotals(
+    client.id,
+    report.id,
+    { totalViews: 777777 },
+    { role: "super_admin" }
+  );
+
+  const cid = new mongoose.Types.ObjectId(client.id);
+  const rid = new mongoose.Types.ObjectId(report.id);
+
+  const entryGain = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/ReelGain/",
+    normalizedUrl: "https://instagram.com/reel/ReelGain/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Instagram Reel (ReelGain)",
+    date: "2026-12-03",
+    views: null,
+    likes: 300,
+    comments: 10,
+    shares: null,
+    metricOverrides: { views: null, likes: 555, comments: null, shares: null, updatedBy: "super_admin" },
+    status: "Published",
+  });
+
+  const entry2019 = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/Reel2019/",
+    normalizedUrl: "https://instagram.com/reel/Reel2019/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Old 2019 Bug Reel",
+    date: "2026-12-02",
+    views: 2019,
+    likes: 90,
+    comments: 3,
+    shares: null,
+    status: "Published",
+  });
+
+  const entryFail = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/ReelFailKeep/",
+    normalizedUrl: "https://instagram.com/reel/ReelFailKeep/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Healthy Reel",
+    date: "2026-12-01",
+    views: 4200,
+    likes: 88,
+    comments: 6,
+    shares: null,
+    status: "Published",
+  });
+
+  const entryStatic = await WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/p/StaticPost1/",
+    normalizedUrl: "https://instagram.com/p/StaticPost1/",
+    platform: "Instagram",
+    category: "Static Post",
+    deliverable: "Static Post",
+    date: "2026-12-01",
+    views: null,
+    likes: 150,
+    comments: 8,
+    shares: null,
+    status: "Published",
+  });
+
+  const app = createApp({
+    reportService: refreshSvc,
+    importService: createImportService({}),
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  const entriesBase = `${baseUrl}/clients/${client.id}/reports/${report.id}/entries`;
+
+  try {
+    // 1. Auth enforcement
+    const unauthOne = await fetch(`${entriesBase}/${entryGain._id}/refresh`, {
+      method: "POST",
+    });
+    assert.equal(unauthOne.status, 403);
+
+    const unauthBatch = await fetch(`${entriesBase}/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit: 5 }),
+    });
+    assert.equal(unauthBatch.status, 403);
+
+    // 2. Single entry refresh populates views, preserves Likes, Comments, entry override & report override
+    const resGain = await fetch(`${entriesBase}/${entryGain._id}/refresh`, {
+      method: "POST",
+      headers: { "x-admin-role": "super_admin" },
+    });
+    assert.equal(resGain.status, 200);
+    const jsonGain = await resGain.json();
+    assert.equal(jsonGain.refreshed, true);
+    assert.equal(jsonGain.entry.views, 12450);
+    assert.equal(jsonGain.entry.originalMetrics.likes, 300); // Stored Likes NEVER overwritten!
+    assert.equal(jsonGain.entry.originalMetrics.comments, 10); // Stored Comments NEVER overwritten!
+    assert.equal(jsonGain.entry.likes, 555); // WorkEntry metricOverride preserved!
+    assert.equal(jsonGain.entry.dataSource, "Instagram Public Live Data");
+    assert.ok(jsonGain.entry.fetchedAt);
+    assert.equal(jsonGain.report.metricOverrides.totalViews, 777777); // Report override preserved!
+
+    // 3. Failed refresh preserves existing valid Views, Likes, and Comments cleanly
+    const resFail = await fetch(`${entriesBase}/${entryFail._id}/refresh`, {
+      method: "POST",
+      headers: { "x-admin-role": "super_admin" },
+    });
+    assert.equal(resFail.status, 200);
+    const jsonFail = await resFail.json();
+    assert.equal(jsonFail.refreshed, false);
+    assert.equal(jsonFail.errorCode, "HTTP_429");
+    assert.equal(jsonFail.entry.views, 4200);
+    assert.equal(jsonFail.entry.likes, 88);
+    assert.equal(jsonFail.entry.comments, 6);
+
+    // 4. Static Post keeps views: null when platform doesn't expose them, and never overwrites Likes/Comments;
+    //    Static Post with genuine platform view count shows it cleanly
+    const resStatic = await fetch(`${entriesBase}/${entryStatic._id}/refresh`, {
+      method: "POST",
+      headers: { "x-admin-role": "super_admin" },
+    });
+    assert.equal(resStatic.status, 200);
+    const jsonStatic = await resStatic.json();
+    assert.equal(jsonStatic.refreshed, true);
+    assert.equal(jsonStatic.entry.views, null);
+    assert.equal(jsonStatic.entry.likes, 150);
+    assert.equal(jsonStatic.entry.comments, 8);
+    assert.equal(jsonStatic.entry.metricDetails.views.status, "not_applicable");
+
+    const entryStaticVideo = await WorkEntry.create({
+      clientId: cid,
+      reportId: rid,
+      postUrl: "https://www.facebook.com/page/posts/StaticVideoWithViews/",
+      normalizedUrl: "https://facebook.com/page/posts/StaticVideoWithViews/",
+      platform: "Facebook",
+      category: "Static Post",
+      deliverable: "Static Video Post",
+      date: "2026-12-01",
+      views: null,
+      likes: 25,
+      comments: 2,
+      shares: 1,
+      status: "Published",
+    });
+    const resStaticVid = await fetch(`${entriesBase}/${entryStaticVideo._id}/refresh`, {
+      method: "POST",
+      headers: { "x-admin-role": "super_admin" },
+    });
+    assert.equal(resStaticVid.status, 200);
+    const jsonStaticVid = await resStaticVid.json();
+    assert.equal(jsonStaticVid.entry.views, 520);
+    assert.equal(jsonStaticVid.entry.likes, 25); // Unchanged!
+    assert.equal(jsonStaticVid.entry.comments, 2); // Unchanged!
+
+    // 5. Cursor-paginated batch refresh processes ALL > 50 eligible entries across chunks without stopping early
+    const bulkReels = [];
+    for (let i = 1; i <= 52; i += 1) {
+      bulkReels.push({
+        clientId: cid,
+        reportId: rid,
+        postUrl: `https://www.facebook.com/reel/BulkReel${i}/`,
+        normalizedUrl: `https://facebook.com/reel/BulkReel${i}/`,
+        platform: "Facebook",
+        category: "Reel",
+        deliverable: `Bulk FB Reel ${i}`,
+        date: "2026-12-01",
+        views: null,
+        likes: 10 + i,
+        comments: 1 + (i % 5),
+        shares: null,
+        status: "Published",
+      });
+    }
+    await WorkEntry.insertMany(bulkReels);
+
+    // Total Reels in report = 3 original (Gain, 2019, FailKeep) + 52 bulk = 55 Reels
+    let afterId = null;
+    let hasMore = true;
+    let chunkCount = 0;
+    let totalProcessed = 0;
+    let totalUpdated = 0;
+    let totalUnavailable = 0;
+    let totalFailed = 0;
+    while (hasMore) {
+      chunkCount += 1;
+      const resBatch = await fetch(`${entriesBase}/refresh`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-admin-role": "super_admin",
+        },
+        body: JSON.stringify({ category: "Reel", limit: 25, afterId }),
+      });
+      assert.equal(resBatch.status, 200);
+      const jsonBatch = await resBatch.json();
+      assert.equal(jsonBatch.totalEligible, 55);
+      assert.equal(jsonBatch.report.metricOverrides.totalViews, 777777);
+      totalProcessed += jsonBatch.processed;
+      totalUpdated += jsonBatch.updatedCount;
+      totalUnavailable += jsonBatch.unavailableCount;
+      totalFailed += jsonBatch.failedCount;
+      hasMore = jsonBatch.hasMore;
+      afterId = jsonBatch.nextAfterId;
+      assert.ok(chunkCount <= 5, "Batch pagination must terminate cleanly");
+    }
+
+    assert.equal(chunkCount, 3); // 25 + 25 + 5
+    assert.equal(totalProcessed, 55);
+    assert.equal(totalUpdated, 53); // Gain + FailKeep (preserved 4200 -> counted failed) wait: Gain + 52 BulkReels = 53
+    assert.equal(totalUnavailable, 1); // Reel2019 cleared leaked 2019 -> null
+    assert.equal(totalFailed, 1); // ReelFailKeep
+
+    const refreshed2019 = await WorkEntry.findById(entry2019._id).lean();
+    assert.equal(refreshed2019.views, null);
+    assert.equal(refreshed2019.likes, 90); // Preserved!
+    assert.equal(refreshed2019.comments, 3); // Preserved!
+
+    const lastBulk = await WorkEntry.findOne({ normalizedUrl: "https://facebook.com/reel/BulkReel52/" }).lean();
+    assert.equal(lastBulk.views, 1052);
+    assert.equal(lastBulk.likes, 62); // 10 + 52 preserved!
+    assert.equal(lastBulk.comments, 3); // 1 + (52 % 5) preserved!
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

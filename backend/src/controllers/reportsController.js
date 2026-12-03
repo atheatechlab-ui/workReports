@@ -74,5 +74,19 @@ export function createReportsController(service = defaultReportService) {
         next(err);
       }
     },
+
+    async updateTotals(req, res, next) {
+      try {
+        const report = await service.updateReportTotals(
+          req.params.clientId,
+          req.params.reportId,
+          req.body || {},
+          { name: req.adminActor || "super_admin", role: "super_admin" }
+        );
+        res.json({ success: true, report });
+      } catch (err) {
+        next(err);
+      }
+    },
   };
 }

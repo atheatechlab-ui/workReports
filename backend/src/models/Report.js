@@ -53,6 +53,15 @@ const reportSchema = new mongoose.Schema(
       unique: true,
       index: true,
     },
+    // Optional Super Admin overrides for report-level aggregate totals
+    metricOverrides: {
+      totalViews: { type: Number, default: null, min: 0 },
+      totalLikes: { type: Number, default: null, min: 0 },
+      totalComments: { type: Number, default: null, min: 0 },
+      totalShares: { type: Number, default: null, min: 0 },
+      updatedAt: { type: Date, default: null },
+      updatedBy: { type: String, trim: true, default: null },
+    },
   },
   {
     timestamps: true,

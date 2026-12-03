@@ -344,12 +344,62 @@ function extractMetaTagContent(html = "", names = []) {
   return "";
 }
 
-function extractInstagramJsonMetrics(html = "", { isReel = false } = {}) {
-  let detectedReel =
+function escapeRegExp(str = "") {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isPlaceholderFacebookHeading(text = "") {
+  const normalized = String(text || "").trim().toLowerCase();
+  return (
+    !normalized ||
+    normalized === "facebook" ||
+    normalized === "video" ||
+    normalized === "watch" ||
+    normalized === "popular videos" ||
+    normalized === "related videos"
+  );
+}
+
+function extractInstagramJsonMetrics(
+  html = "",
+  { isReel = false, isCanonicalPage = false, shortcode = "" } = {}
+) {
+  let targetHtml = html;
+  if (isCanonicalPage && shortcode) {
+    const scMatch = html.match(
+      new RegExp(`(?:\\\\*"|")shortcode(?:\\\\*"|")\\s*:\\s*(?:\\\\*"|")${escapeRegExp(shortcode)}(?:\\\\*"|")`, "i")
+    );
+    if (scMatch && scMatch.index !== undefined) {
+      const start = Math.max(0, scMatch.index - 400);
+      const end = Math.min(html.length, scMatch.index + 2400);
+      targetHtml = html.slice(start, end);
+    }
+  }
+
+  // On full canonical HTML pages, global JS bundles include "video_duration" / "clips" strings
+  // unrelated to the requested /p/ Static Post; only trust script markers on embeds or scoped shortcode blocks.
+  // Carousel posts (/p/ with GraphSidecar) may have child video slides ("is_video":true) while remaining Static Posts.
+  const hasClipsProductType =
+    targetHtml.includes('"product_type":"clips"') ||
+    targetHtml.includes('\\"product_type\\":\\"clips\\"');
+  const isSidecarCarousel =
+    targetHtml.includes("GraphSidecar") ||
+    targetHtml.includes("edge_sidecar_to_children");
+  const hasExplicitVideoViews =
+    /(?:\\*"|")video_view_count(?:\\*"|")\s*:\s*(\d+)/i.test(targetHtml);
+  const isSingleEmbedVideo =
+    !isCanonicalPage &&
+    !isSidecarCarousel &&
+    (targetHtml.includes('"is_video":true') ||
+      targetHtml.includes('\\"is_video\\":true')) &&
+    (hasExplicitVideoViews ||
+      /(?:\\*"|")video_duration(?:\\*"|")\s*:\s*[1-9]/i.test(targetHtml));
+
+  const canDetectReelFromHtml = !isCanonicalPage || targetHtml !== html;
+  const detectedReel =
     isReel ||
-    html.includes('"product_type":"clips"') ||
-    html.includes("video_duration") ||
-    html.includes('"is_video":true');
+    (canDetectReelFromHtml && (hasClipsProductType || isSingleEmbedVideo));
+
   let views = null;
   let likes = null;
   let comments = null;
@@ -357,53 +407,74 @@ function extractInstagramJsonMetrics(html = "", { isReel = false } = {}) {
   let thumbnail = "";
   let caption = "";
 
-  if (detectedReel) {
+  // Strict JSON key:digits matchers — reject :null instead of scanning downstream into caption unicode (\u2019 -> 2019)
+  if (detectedReel && (canDetectReelFromHtml || isReel)) {
     const viewMatch =
-      html.match(/video_view_count[^\d]*(\d+)/i) ||
-      html.match(/play_count[^\d]*(\d+)/i);
+      targetHtml.match(/(?:\\*"|")video_view_count(?:\\*"|")\s*:\s*(\d+)/i) ||
+      targetHtml.match(/(?:\\*"|")play_count(?:\\*"|")\s*:\s*(\d+)/i) ||
+      targetHtml.match(/(?:\\*"|")ig_play_count(?:\\*"|")\s*:\s*(\d+)/i);
     if (viewMatch) views = Number.parseInt(viewMatch[1], 10);
   }
 
   const likesHiddenByCreator =
-    /likes? are hidden|like_and_view_counts_disabled["\\]*:\s*true/i.test(html);
-  const likeMatch =
-    html.match(/edge_liked_by[^\d-]*(-?\d+)/i) ||
-    html.match(/like_count[^\d-]*(-?\d+)/i);
-  if (likeMatch) {
-    const parsedLikes = Number.parseInt(likeMatch[1], 10);
-    if (parsedLikes > 0) {
-      likes = parsedLikes;
-    } else if (parsedLikes === 0 && !likesHiddenByCreator) {
-      const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
-      likes = textLikeMatch ? parseExactInteger(textLikeMatch[1]) : 0;
+    /likes? are hidden|like_and_view_counts_disabled["\\]*:\s*true/i.test(
+      targetHtml
+    );
+
+  if (canDetectReelFromHtml || isReel) {
+    const likeMatch =
+      targetHtml.match(
+        /(?:\\*"|")edge_liked_by(?:\\*"|")\s*:\s*\{\s*(?:\\*"|")count(?:\\*"|")\s*:\s*(-?\d+)/i
+      ) ||
+      targetHtml.match(/(?:\\*"|")like_count(?:\\*"|")\s*:\s*(-?\d+)/i);
+    if (likeMatch) {
+      const parsedLikes = Number.parseInt(likeMatch[1], 10);
+      if (parsedLikes > 0) {
+        likes = parsedLikes;
+      } else if (parsedLikes === 0 && !likesHiddenByCreator) {
+        if (!isCanonicalPage) {
+          const domLikeMatch = html.match(
+            /<a[^>]+data-log-event=["']likeCountClick["'][^>]*>\s*([\d,]+)\s*likes?\s*<\/a>/i
+          );
+          likes = domLikeMatch ? parseExactInteger(domLikeMatch[1]) : 0;
+        } else {
+          likes = 0;
+        }
+      }
+    } else if (!isCanonicalPage) {
+      const domLikeMatch = html.match(
+        /<a[^>]+data-log-event=["']likeCountClick["'][^>]*>\s*([\d,]+)\s*likes?\s*<\/a>/i
+      );
+      if (domLikeMatch) likes = parseExactInteger(domLikeMatch[1]);
     }
-  } else {
-    const textLikeMatch = html.match(/(\d[\d,.KMkm]*)\s*likes?/i);
-    if (textLikeMatch) likes = parseExactInteger(textLikeMatch[1]);
+
+    const commentMatch =
+      targetHtml.match(
+        /(?:\\*"|")edge_media_to_comment(?:\\*"|")\s*:\s*\{\s*(?:\\*"|")count(?:\\*"|")\s*:\s*(\d+)/i
+      ) ||
+      targetHtml.match(/(?:\\*"|")comment_count(?:\\*"|")\s*:\s*(\d+)/i);
+    if (commentMatch) {
+      comments = Number.parseInt(commentMatch[1], 10);
+    } else if (!isCanonicalPage) {
+      const domCommentMatch = html.match(
+        /<a[^>]+data-log-event=["']captionCommentsClick["'][^>]*>\s*(?:View all\s+)?([\d,]+)\s*comments?\s*<\/a>/i
+      );
+      if (domCommentMatch) {
+        comments = parseExactInteger(domCommentMatch[1]);
+      }
+    }
   }
 
-  const commentMatch =
-    html.match(/edge_media_to_comment[^\d]*(\d+)/i) ||
-    html.match(/comment_count[^\d]*(\d+)/i);
-  if (commentMatch) {
-    comments = Number.parseInt(commentMatch[1], 10);
-  } else {
-    const textCommentMatch = html.match(/(\d[\d,.KMkm]*)\s*comments?/i);
-    if (textCommentMatch) {
-      comments = parseExactInteger(textCommentMatch[1]);
-    }
-  }
-
-  const ownerMatch = html.match(
-    /(?:\\*"|")username(?:\\*"|"):\s*(?:\\*"|")([a-zA-Z0-9_.]+)/i
+  const ownerMatch = targetHtml.match(
+    /(?:\\*"|")username(?:\\*"|")\s*:\s*(?:\\*"|")([a-zA-Z0-9_.]+)/i
   );
   if (ownerMatch) pageName = `@${ownerMatch[1]}`;
 
   const displayUrlMatch =
-    html.match(
+    targetHtml.match(
       /display_url(?:\\*"|")\s*:\s*(?:\\*"|")(https?(?::\\*\/\\*\/)[^"\s<>]+?)(?:\\*"|")/i
     ) ||
-    html.match(
+    targetHtml.match(
       /thumbnail_url(?:\\*"|")\s*:\s*(?:\\*"|")(https?(?::\\*\/\\*\/)[^"\s<>]+?)(?:\\*"|")/i
     ) ||
     html.match(
@@ -416,12 +487,12 @@ function extractInstagramJsonMetrics(html = "", { isReel = false } = {}) {
     thumbnail = sanitizeThumbnailUrl(displayUrlMatch[1]);
   }
 
-  const captionJsonMatch = html.match(
+  const captionJsonMatch = targetHtml.match(
     /edge_media_to_caption[\s\S]{0,200}?"text"\s*:\s*"((?:[^"\\]|\\.)*)"/i
   );
   if (captionJsonMatch?.[1]) {
     caption = decodeJsonStringLiteral(captionJsonMatch[1]);
-  } else {
+  } else if (!isCanonicalPage) {
     const captionDivMatch = html.match(
       /<div[^>]+class=["'][^"']*Caption["'][^>]*>([\s\S]*?)<\/div>/i
     );
@@ -623,6 +694,7 @@ export class MetaApiService {
     pageName,
     pagePostId,
     stats = null,
+    skipOptionalMetadata = false,
   }) {
     if (env.meta.mockMode) {
       return this.buildMockResponse({
@@ -709,6 +781,7 @@ export class MetaApiService {
         pageName,
         pagePostId,
         graphError,
+        skipOptionalMetadata,
       });
     }
 
@@ -1218,25 +1291,125 @@ export class MetaApiService {
       });
 
       const html = String(res.data || "");
+      const finalUrl = res.request?.res?.responseUrl || fetchUrl;
+      const ogUrl = extractMetaTagContent(html, ["og:url"]);
+      const ogTitleRaw = extractMetaTagContent(html, ["og:title"]);
+      const ogDescRaw = extractMetaTagContent(html, ["og:description", "description"]);
+      const titleTagRaw = html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || "";
 
-      // 1. Video Views (Reels & Videos only)
-      if (isReel) {
-        if (videoId) {
-          const targetPlayRegex = new RegExp(
-            `(?:"id"\\s*:\\s*"${videoId}"[\\s\\S]{0,500}?"play_count"\\s*:\\s*(\\d+)|"play_count"\\s*:\\s*(\\d+)[\\s\\S]{0,500}?"id"\\s*:\\s*"${videoId}")`,
+      const cleanOgTitle = cleanHtmlText(ogTitleRaw);
+      const cleanTitleTag = cleanHtmlText(titleTagRaw);
+      const lowerOgTitle = cleanOgTitle.toLowerCase();
+      const lowerTitleTag = cleanTitleTag.toLowerCase();
+
+      // Re-resolve target IDs after redirects (/share/r/... -> /reel/<id>/)
+      const resolvedTarget = extractFacebookTarget(ogUrl || finalUrl || postUrl);
+      const targetVideoId = resolvedTarget.videoId || videoId;
+      const targetPostId = resolvedTarget.postId || postId;
+
+      const explicitUnavailable =
+        /this content isn't available right now|page isn't available|video isn't available|content not found/i.test(
+          html
+        );
+      if (explicitUnavailable) {
+        throw new MetaFetchError(
+          "Facebook post is private, deleted, or metrics are unavailable publicly.",
+          { code: "FB_POST_UNAVAILABLE", retryable: false }
+        );
+      }
+
+      const targetVideoNodeRegex = targetVideoId
+        ? new RegExp(
+            `"(?:id|video_id)"\\s*:\\s*"${escapeRegExp(targetVideoId)}"`,
+            "gi"
+          )
+        : null;
+      const targetVideoNodeMatches = targetVideoNodeRegex
+        ? [...html.matchAll(targetVideoNodeRegex)]
+        : [];
+      const hasVideoNodeInHtml = targetVideoNodeMatches.length > 0;
+      const hasPostNodeInHtml = targetPostId
+        ? new RegExp(
+            `"(?:subscription_target_id|id)"\\s*:\\s*"${escapeRegExp(targetPostId)}"`,
             "i"
+          ).test(html)
+        : false;
+
+      // Reject generic Watch / "Popular videos" feed pages returned for unavailable videos or /watch root
+      const redirectedToWatchRoot =
+        !targetVideoId &&
+        /\/watch\/?$/i.test(
+          (() => {
+            try {
+              return new URL(ogUrl || finalUrl).pathname;
+            } catch {
+              return "";
+            }
+          })()
+        );
+      const hasExplicitWatchShellHeading =
+        lowerTitleTag === "video" ||
+        lowerTitleTag === "watch" ||
+        lowerTitleTag === "popular videos" ||
+        lowerOgTitle === "popular videos" ||
+        lowerOgTitle === "watch" ||
+        lowerOgTitle === "video";
+      const isGenericWatchShell =
+        redirectedToWatchRoot ||
+        (hasExplicitWatchShellHeading &&
+          (!ogUrl || /\/watch\/?$/i.test(ogUrl)) &&
+          !hasVideoNodeInHtml &&
+          !hasPostNodeInHtml);
+
+      if (isGenericWatchShell) {
+        throw new MetaFetchError(
+          "Facebook post redirected to generic Watch feed; post-specific metrics unavailable.",
+          { code: "FB_POST_UNAVAILABLE", retryable: false }
+        );
+      }
+
+      let targetFeedbackId = "";
+      let targetVideoSlice = "";
+      // Facebook SSR embeds multiple nodes for the same videoId (player config, feed unit, stats summary).
+      // Prefer the slice containing total play_count; fall back to video_view_count only if play_count is absent.
+      for (const nodeMatch of targetVideoNodeMatches) {
+        if (nodeMatch.index === undefined) continue;
+        const candidateSlice = html.slice(
+          nodeMatch.index,
+          Math.min(html.length, nodeMatch.index + 950)
+        );
+        const hasPlayCount = /"play_count"\s*:\s*\d+/i.test(candidateSlice);
+        const hasViewCount =
+          /"video_post_view_count"\s*:\s*\d+/i.test(candidateSlice) ||
+          /"video_view_count"\s*:\s*\d+/i.test(candidateSlice);
+        if (hasPlayCount) {
+          targetVideoSlice = candidateSlice;
+          const fbIdM = candidateSlice.match(
+            /"is_play_count_supported"\s*:\s*(?:true|false)\s*,\s*"id"\s*:\s*"([^"]+)"/i
           );
-          const targetPlayMatch = html.match(targetPlayRegex);
-          if (targetPlayMatch) {
-            const val = Number.parseInt(
-              targetPlayMatch[1] || targetPlayMatch[2],
-              10
-            );
+          if (fbIdM?.[1]) targetFeedbackId = fbIdM[1];
+          break;
+        }
+        if (!targetVideoSlice && hasViewCount) {
+          targetVideoSlice = candidateSlice;
+        }
+      }
+
+      // 1. Video Views (Reels & Videos only; strictly scoped to target video node or exact og:title)
+      if (isReel) {
+        if (targetVideoSlice) {
+          const scopedViewMatch =
+            targetVideoSlice.match(/"play_count"\s*:\s*(\d+)/i) ||
+            targetVideoSlice.match(/"video_post_view_count"\s*:\s*(\d+)/i) ||
+            targetVideoSlice.match(/"video_view_count"\s*:\s*(\d+)/i);
+          if (scopedViewMatch) {
+            const val = Number.parseInt(scopedViewMatch[1], 10);
             if (!Number.isNaN(val) && val >= 0) views = val;
           }
         }
 
-        if (views === null) {
+        // Only use non-node-anchored UFI2/play_count if HTML didn't contain a video node (e.g. minimal SSR/tests)
+        if (views === null && !targetVideoId) {
           const ufiPlayMatch =
             html.match(
               /UFI2ViewCountRenderer[\s\S]{0,350}?"play_count":\s*(\d+)/i
@@ -1250,31 +1423,15 @@ export class MetaApiService {
           }
         }
 
-        if (views === null) {
-          const playMatch = html.match(/"play_count":\s*(\d+)/i);
-          if (playMatch) {
-            const val = Number.parseInt(playMatch[1], 10);
+        if (views === null && cleanOgTitle) {
+          const exactMatch = cleanOgTitle.match(/^([0-9,]+)\s+views\b/i);
+          if (exactMatch) {
+            const val = Number.parseInt(exactMatch[1].replace(/,/g, ""), 10);
             if (!Number.isNaN(val) && val >= 0) views = val;
           }
         }
 
-        if (views === null) {
-          const ogTitle = html.match(
-            /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i
-          );
-          if (ogTitle) {
-            const exactMatch = ogTitle[1].match(/^([0-9,]+)\s+views/i);
-            if (exactMatch && !/[kmKM]/.test(exactMatch[1])) {
-              const val = Number.parseInt(
-                exactMatch[1].replace(/,/g, ""),
-                10
-              );
-              if (!Number.isNaN(val) && val >= 0) views = val;
-            }
-          }
-        }
-
-        if (views === null) {
+        if (views === null && !hasVideoNodeInHtml && !targetVideoId) {
           const viewMatch =
             html.match(/"video_view_count":\s*(\d+)/i) ||
             html.match(/"video_post_view_count":\s*(\d+)/i);
@@ -1285,57 +1442,144 @@ export class MetaApiService {
         }
       }
 
-      // 2. Likes / Reactions (exact integer only)
-      const reactionMatch =
-        html.match(/"reaction_count":\s*\{\s*"count":\s*(\d+)/i) ||
-        html.match(/"reaction_count":\s*(\d+)/i) ||
-        html.match(/"likers":\s*\{\s*"count":\s*(\d+)/i) ||
-        html.match(/"like_count":\s*(\d+)/i) ||
-        html.match(/"i18n_reaction_count":\s*"(\d+)"/i);
-      if (reactionMatch) {
-        likes = Number.parseInt(reactionMatch[1], 10);
-      } else {
-        const ogDesc = html.match(
-          /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i
+      // Build scoped feedback text for the target post when Relay feedback anchors exist
+      const feedbackScopes = [];
+      if (targetFeedbackId) {
+        const idxFb = html.indexOf(
+          `"feedback":{"id":"${targetFeedbackId}"`
         );
-        if (ogDesc) {
-          const rawDesc = cleanHtmlText(ogDesc[1]);
-          const exactLikeMatch = rawDesc.match(
-            /(\d[\d,]*)\s*(?:likes?|reactions?)/i
+        if (idxFb !== -1) {
+          feedbackScopes.push(html.slice(idxFb, Math.min(html.length, idxFb + 2500)));
+        }
+      }
+      if (targetPostId) {
+        const subRe = new RegExp(
+          `"subscription_target_id"\\s*:\\s*"${escapeRegExp(targetPostId)}"`,
+          "i"
+        );
+        const subM = html.match(subRe);
+        if (subM && subM.index !== undefined) {
+          feedbackScopes.push(
+            html.slice(
+              Math.max(0, subM.index - 200),
+              Math.min(html.length, subM.index + 2200)
+            )
           );
-          if (exactLikeMatch && !/\d+[.,]\d+[kmKM]/.test(rawDesc)) {
+        }
+      }
+
+      const extractMainReactions = (src) =>
+        src.match(
+          /"reaction_count"\s*:\s*\{\s*"count"\s*:\s*(\d+)\s*,\s*"is_empty"\s*:\s*(?:true|false)/i
+        );
+      const extractGenericReactions = (src) =>
+        src.match(/"reaction_count"\s*:\s*\{\s*"count"\s*:\s*(\d+)/i) ||
+        src.match(/"reaction_count"\s*:\s*(\d+)/i) ||
+        src.match(/"likers"\s*:\s*\{\s*"count"\s*:\s*(\d+)/i) ||
+        src.match(/"like_count"\s*:\s*(\d+)/i) ||
+        src.match(/"i18n_reaction_count"\s*:\s*"(\d+)"/i);
+
+      const extractMainComments = (src) =>
+        src.match(/"total_comment_count"\s*:\s*(\d+)/i) ||
+        src.match(
+          /"comment_rendering_instance"\s*:\s*\{\s*"comments"\s*:\s*\{\s*"total_count"\s*:\s*(\d+)/i
+        );
+      const extractGenericComments = (src) =>
+        src.match(/"total_comment_count"\s*:\s*(\d+)/i) ||
+        src.match(/"comments"\s*:\s*\{\s*"total_count"\s*:\s*(\d+)/i) ||
+        src.match(/"comment_count"\s*:\s*\{\s*"total_count"\s*:\s*(\d+)/i) ||
+        src.match(/"comment_count"\s*:\s*(\d+)/i);
+
+      const extractMainShares = (src) =>
+        src.match(
+          /"share_count"\s*:\s*\{\s*"count"\s*:\s*(\d+)\s*,\s*"is_empty"\s*:\s*(?:true|false)/i
+        ) || src.match(/"i18n_share_count"\s*:\s*"(\d+)"/i);
+      const extractGenericShares = (src) =>
+        src.match(/"share_count"\s*:\s*\{\s*"count"\s*:\s*(\d+)/i) ||
+        src.match(/"shares"\s*:\s*\{\s*"count"\s*:\s*(\d+)/i) ||
+        src.match(/"i18n_share_count"\s*:\s*"(\d+)"/i) ||
+        src.match(/"share_count"\s*:\s*(\d+)/i);
+
+      const isMultiFeedRelayPage = /"comment_count_reduced"\s*:\s*"/i.test(html);
+
+      // 2. Likes / Reactions (target-scoped / main feedback first — never Related videos pill counts)
+      for (const scope of feedbackScopes) {
+        const m = extractMainReactions(scope) || extractGenericReactions(scope);
+        if (m) {
+          likes = Number.parseInt(m[1], 10);
+          break;
+        }
+      }
+      if (likes === null) {
+        const mainReact = extractMainReactions(html);
+        const fallbackReact = !isMultiFeedRelayPage
+          ? extractGenericReactions(html)
+          : null;
+        const m = mainReact || fallbackReact;
+        if (m) {
+          likes = Number.parseInt(m[1], 10);
+        } else if (ogDescRaw) {
+          const rawDesc = cleanHtmlText(ogDescRaw);
+          const descHeader = rawDesc.split(/\s+-\s+/)[0];
+          const exactLikeMatch = descHeader.match(
+            /\b(\d[\d,]*)\s*(?:likes?|reactions?)\b/i
+          );
+          if (exactLikeMatch) {
             likes = parseExactInteger(exactLikeMatch[1]);
           }
         }
       }
 
-      // 3. Comments (exact integer only)
-      const commentMatch =
-        html.match(/"total_comment_count":\s*(\d+)/i) ||
-        html.match(/"comments":\s*\{\s*"total_count":\s*(\d+)/i) ||
-        html.match(/"comment_count":\s*(\d+)/i);
-      if (commentMatch) {
-        comments = Number.parseInt(commentMatch[1], 10);
-      } else {
-        const ogDesc = html.match(
-          /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i
-        );
-        if (ogDesc) {
-          const rawDesc = cleanHtmlText(ogDesc[1]);
-          const exactCommMatch = rawDesc.match(/(\d[\d,]*)\s*comments?/i);
-          if (exactCommMatch && !/\d+[.,]\d+[kmKM]/.test(rawDesc)) {
+      // 3. Comments (target-scoped / main feedback first)
+      for (const scope of feedbackScopes) {
+        const m = extractMainComments(scope) || extractGenericComments(scope);
+        if (m) {
+          comments = Number.parseInt(m[1], 10);
+          break;
+        }
+      }
+      if (comments === null) {
+        const mainComm = extractMainComments(html);
+        const fallbackComm = !isMultiFeedRelayPage
+          ? extractGenericComments(html)
+          : null;
+        const m = mainComm || fallbackComm;
+        if (m) {
+          comments = Number.parseInt(m[1], 10);
+        } else if (ogDescRaw) {
+          const rawDesc = cleanHtmlText(ogDescRaw);
+          const descHeader = rawDesc.split(/\s+-\s+/)[0];
+          const exactCommMatch = descHeader.match(/\b(\d[\d,]*)\s*comments?\b/i);
+          if (exactCommMatch) {
             comments = parseExactInteger(exactCommMatch[1]);
           }
         }
       }
 
-      // 4. Shares (exact integer when present in SSR HTML; otherwise null)
-      const shareMatch =
-        html.match(/"share_count":\s*\{\s*"count":\s*(\d+)/i) ||
-        html.match(/"shares":\s*\{\s*"count":\s*(\d+)/i) ||
-        html.match(/"share_count":\s*(\d+)/i);
-      if (shareMatch) {
-        shares = Number.parseInt(shareMatch[1], 10);
+      // 4. Shares (target-scoped / main feedback first; null when omitted on Reels)
+      for (const scope of feedbackScopes) {
+        const m = extractMainShares(scope) || extractGenericShares(scope);
+        if (m) {
+          shares = Number.parseInt(m[1], 10);
+          break;
+        }
+      }
+      if (shares === null) {
+        const mainShare = extractMainShares(html);
+        const fallbackShare = !isMultiFeedRelayPage
+          ? extractGenericShares(html)
+          : null;
+        const m = mainShare || fallbackShare;
+        if (m) {
+          shares = Number.parseInt(m[1], 10);
+        } else if (ogDescRaw) {
+          const rawDesc = cleanHtmlText(ogDescRaw);
+          const descHeader = rawDesc.split(/\s+-\s+/)[0];
+          const exactShareMatch = descHeader.match(/\b(\d[\d,]*)\s*shares?\b/i);
+          if (exactShareMatch) {
+            shares = parseExactInteger(exactShareMatch[1]);
+          }
+        }
       }
 
       // 5. Author / Page Name
@@ -1344,34 +1588,43 @@ export class MetaApiService {
         html.match(/"actors":\s*\[\s*\{\s*"name":\s*"((?:[^"\\]|\\.)+)"/i) ||
         html.match(/"author":\s*\{[^}]*"name":\s*"((?:[^"\\]|\\.)+)"/i);
       if (ownerMatch) {
-        pageName = decodeJsonStringLiteral(ownerMatch[1]);
-      } else {
-        const ogTitle = html.match(
-          /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i
-        );
-        if (ogTitle) {
-          const titleText = cleanHtmlText(ogTitle[1]);
-          const parts = titleText.split(/\s*\|\s*|\s*•\s*|\s*-\s*/);
-          const candidate =
-            parts.length > 1 ? parts[parts.length - 1].trim() : titleText.trim();
-          if (candidate && candidate.toLowerCase() !== "facebook") {
-            pageName = candidate;
-          }
+        const candidateOwner = decodeJsonStringLiteral(ownerMatch[1]);
+        if (!isPlaceholderFacebookHeading(candidateOwner)) {
+          pageName = candidateOwner;
+        }
+      } else if (cleanOgTitle) {
+        const parts = cleanOgTitle.split(/\s*\|\s*|\s*•\s*|\s*-\s*/);
+        const candidate =
+          parts.length > 1 ? parts[parts.length - 1].trim() : cleanOgTitle.trim();
+        if (!isPlaceholderFacebookHeading(candidate)) {
+          pageName = candidate;
         }
       }
 
-      // 6. Caption (unescape quotes, newlines, and unicode surrogate pairs)
+      // 6. Caption (unescape quotes, newlines, and unicode surrogate pairs; ignore Watch headings)
       const msgMatch = html.match(
         /"message":\s*\{\s*"text":\s*"((?:[^"\\]|\\.)*)"/i
       );
       if (msgMatch && msgMatch[1]) {
-        caption = decodeJsonStringLiteral(msgMatch[1]);
-      } else {
-        const ogDesc = html.match(
-          /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i
-        );
-        if (ogDesc) {
-          caption = cleanHtmlText(ogDesc[1]);
+        const candidateMsg = decodeJsonStringLiteral(msgMatch[1]);
+        if (!isPlaceholderFacebookHeading(candidateMsg)) {
+          caption = candidateMsg;
+        }
+      }
+      if (!caption && ogDescRaw) {
+        const candidateDesc = cleanHtmlText(ogDescRaw);
+        if (!isPlaceholderFacebookHeading(candidateDesc)) {
+          caption = candidateDesc;
+        }
+      }
+      if (!caption && cleanOgTitle) {
+        const titleParts = cleanOgTitle.split(/\s*\|\s*/);
+        const titleBody =
+          titleParts.length > 1 && /\bviews\b|\breactions\b/i.test(titleParts[0])
+            ? titleParts.slice(1).join(" | ").trim()
+            : cleanOgTitle;
+        if (!isPlaceholderFacebookHeading(titleBody)) {
+          caption = titleBody;
         }
       }
 
@@ -1390,6 +1643,7 @@ export class MetaApiService {
         }
       }
     } catch (err) {
+      if (err instanceof MetaFetchError) throw err;
       const classified = classifyAxiosOrMetaError(err);
       if (classified.retryable) throw classified;
       if (graphError && graphError.code !== "META_PAGE_ROLE_OR_2FA_REQUIRED") {
@@ -1485,6 +1739,7 @@ export class MetaApiService {
     pageName: fallbackPageName,
     pagePostId: fallbackPostId,
     graphError = null,
+    skipOptionalMetadata = false,
   }) {
     const shortcode = extractInstagramShortcode(postUrl) || fallbackPostId;
     if (!shortcode) {
@@ -1496,12 +1751,14 @@ export class MetaApiService {
 
     let isReel = inferredCategory === "Reel" || /\/reel/i.test(postUrl);
     let likes = null;
+    let likesHidden = false;
     let comments = null;
     let views = null;
     let caption = "";
     let thumbnail = "";
     let pageName = fallbackPageName || "@instagram";
 
+    let embedUnavailable = false;
     // Step 1: Public Instagram Embed (/embed/captioned/)
     try {
       const embedUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/embed/captioned/`;
@@ -1516,14 +1773,19 @@ export class MetaApiService {
 
       // Instagram returns an ebmMessage placeholder on /embed/captioned/ for embed-disabled
       // or restricted posts even when the post itself is live and public on /reel/<shortcode>/.
-      const embedUnavailable =
+      embedUnavailable =
         /link to this photo or video may be broken|post may have been removed|sorry, this page isn't available|page not found/i.test(
           html
         );
 
       if (!embedUnavailable) {
-        const extracted = extractInstagramJsonMetrics(html, { isReel });
+        const extracted = extractInstagramJsonMetrics(html, {
+          isReel,
+          isCanonicalPage: false,
+          shortcode,
+        });
         isReel = extracted.isReel;
+        if (extracted.likesHidden) likesHidden = true;
         if (extracted.views !== null) views = extracted.views;
         if (extracted.likes !== null) likes = extracted.likes;
         if (extracted.comments !== null) comments = extracted.comments;
@@ -1536,17 +1798,21 @@ export class MetaApiService {
         }
       }
     } catch (err) {
+      embedUnavailable = true;
       const classified = classifyAxiosOrMetaError(err);
       if (classified.retryable) throw classified;
     }
 
-    // Step 2: Canonical post OpenGraph + SSR extraction whenever metrics, thumbnail, or caption are missing.
-    // Must still run even if /embed/captioned/ returned an embed-disabled placeholder.
-    if (
-      (likes === null && comments === null && (!isReel || views === null)) ||
-      !thumbnail ||
-      !caption
-    ) {
+    // Step 2: Canonical post OpenGraph + SSR extraction whenever any applicable metric,
+    // thumbnail, or caption is missing. Must still run even if /embed/captioned/ omitted fields.
+    const shouldFetchCanonical = skipOptionalMetadata
+      ? embedUnavailable || (isReel && views === null && likes === null && comments === null)
+      : (!likesHidden && likes === null) ||
+        comments === null ||
+        (isReel && views === null) ||
+        !thumbnail ||
+        !caption;
+    if (shouldFetchCanonical) {
       try {
         const ogUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/`;
         const ogRes = await this.publicHttp.get(ogUrl, {
@@ -1560,7 +1826,11 @@ export class MetaApiService {
         });
         const ogHtml = String(ogRes.data || "");
 
-        const extractedOgJson = extractInstagramJsonMetrics(ogHtml, { isReel });
+        const extractedOgJson = extractInstagramJsonMetrics(ogHtml, {
+          isReel,
+          isCanonicalPage: true,
+          shortcode,
+        });
         const isGenericPageName =
           !pageName || pageName === "@instagram" || pageName === "Instagram Page";
         if (extractedOgJson.isReel) isReel = true;
@@ -1589,8 +1859,12 @@ export class MetaApiService {
         ]);
         if (rawOgDesc) {
           const descContent = cleanHtmlText(rawOgDesc);
-          const likeM = descContent.match(/(\d[\d,.KMkm]*)\s*likes?/i);
-          const commM = descContent.match(/(\d[\d,.KMkm]*)\s*comments?/i);
+          const metaBoundary = /\s+-\s+@?[a-zA-Z0-9_.]+\s+on\s+/i;
+          const metaHeader = metaBoundary.test(descContent)
+            ? descContent.split(metaBoundary)[0]
+            : descContent.split(/:\s*"/)[0];
+          const likeM = metaHeader.match(/\b(\d[\d,.KMkm]*)\s*likes?\b/i);
+          const commM = metaHeader.match(/\b(\d[\d,.KMkm]*)\s*comments?\b/i);
           const userM = descContent.match(/-\s*@?([a-zA-Z0-9_.]+)\s+on\s+/i);
           const capM = descContent.match(/:\s*"([\s\S]+)"\s*\.?$/);
 

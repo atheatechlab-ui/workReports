@@ -10,6 +10,7 @@ import {
   Pencil,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Undo2,
   UserCircle2,
 } from "lucide-react";
@@ -22,6 +23,35 @@ import {
 } from "../utils/formatters";
 import { getClientPreviewUrl } from "../api/api";
 
+const OVERRIDE_KEYS = ["totalViews", "totalLikes", "totalComments", "totalShares"];
+
+const focusRing =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1";
+
+const btnBase = `inline-flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${focusRing}`;
+const btnSecondary = `${btnBase} border border-slate-200 bg-white px-3 py-2 text-slate-700 hover:bg-slate-50`;
+
+function Meta({ icon: Icon, label, children }) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5" title={label}>
+      <Icon className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+      <span className="sr-only">{label}:</span>
+      <span className="truncate font-medium text-slate-700">{children}</span>
+    </span>
+  );
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="rounded-lg bg-slate-50 px-3 py-2.5">
+      <dt className="text-[11px] font-medium text-slate-500">{label}</dt>
+      <dd className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">
+        {formatMetric(value)}
+      </dd>
+    </div>
+  );
+}
+
 export function ReportCard({
   report,
   clientName = "",
@@ -31,86 +61,95 @@ export function ReportCard({
   onPreviewClient,
   onNewLink,
   onOpen = null,
+  onEditTotals = null,
 }) {
-  const stats = Array.isArray(report.entries)
+  const calculatedStats = Array.isArray(report.entries)
     ? calculateReportStats(report.entries)
-    : report.stats || calculateReportStats([]);
+    : report.calculatedStats || report.stats || calculateReportStats([]);
+  const overrides = report.metricOverrides || {};
+  const pick = (key) =>
+    typeof overrides[key] === "number" ? overrides[key] : calculatedStats[key];
+
+  const stats = Array.isArray(report.entries)
+    ? {
+        ...calculatedStats,
+        totalViews: pick("totalViews"),
+        totalLikes: pick("totalLikes"),
+        totalComments: pick("totalComments"),
+        totalShares: pick("totalShares"),
+      }
+    : report.stats || calculatedStats;
+
+  const hasTotalOverrides = OVERRIDE_KEYS.some(
+    (k) => typeof overrides[k] === "number"
+  );
   const isPublished = report.status === "Published";
   const previewUrl = getClientPreviewUrl(report.publicToken);
   const reportRoute = `/clients/${report.clientId}/reports/${report.id}`;
 
+  const metrics = [
+    { label: "Views", value: stats.totalViews },
+    { label: "Likes", value: stats.totalLikes },
+    { label: "Comments", value: stats.totalComments },
+    { label: "Shares", value: stats.totalShares },
+  ].filter((m) => m.value !== undefined);
+
+  const openClasses = `${btnBase} bg-slate-900 px-4 py-2 text-white hover:bg-indigo-600`;
+
   return (
-    <article className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs sm:p-6">
-      {/* Header Row: Title, Status, Rename / Publish / Open */}
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0 flex-1 space-y-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
+    <article className="rounded-2xl border border-slate-200 bg-white shadow-xs">
+      {/* Header */}
+      <div className="flex flex-col gap-4 p-5 sm:p-6 lg:flex-row lg:items-start lg:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <Link
               to={reportRoute}
-              className="text-lg font-bold tracking-tight text-slate-900 hover:text-indigo-600"
+              className={`rounded text-lg font-bold tracking-tight text-slate-900 hover:text-indigo-600 ${focusRing}`}
             >
               {report.title}
             </Link>
             <StatusBadge status={report.status} showIcon size="md" />
           </div>
 
-          {/* Metadata pills: Date range, Client name, Project name, Report owner */}
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-600">
-            <span className="inline-flex items-center gap-1.5">
-              <Calendar className="h-3.5 w-3.5 text-slate-400" />
-              <span className="font-medium text-slate-500">Period:</span>
-              <span className="font-semibold text-slate-800">
-                {formatDate(report.periodStart)} — {formatDate(report.periodEnd)}
-              </span>
-            </span>
-
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+            <Meta icon={Calendar} label="Period">
+              {formatDate(report.periodStart)} – {formatDate(report.periodEnd)}
+            </Meta>
             {clientName ? (
-              <span className="inline-flex items-center gap-1.5">
-                <Building2 className="h-3.5 w-3.5 text-slate-400" />
-                <span className="font-medium text-slate-500">Client:</span>
-                <span className="font-semibold text-slate-800">{clientName}</span>
-              </span>
+              <Meta icon={Building2} label="Client">
+                {clientName}
+              </Meta>
             ) : null}
-
-            <span className="inline-flex items-center gap-1.5">
-              <FolderKanban className="h-3.5 w-3.5 text-slate-400" />
-              <span className="font-medium text-slate-500">Project:</span>
-              <span className="font-semibold text-slate-800">
-                {report.projectName || "General Retainer"}
-              </span>
-            </span>
-
-            <span className="inline-flex items-center gap-1.5">
-              <UserCircle2 className="h-3.5 w-3.5 text-slate-400" />
-              <span className="font-medium text-slate-500">Owner:</span>
-              <span className="font-semibold text-slate-800">
-                {report.owner || "Marcus Reid"}
-              </span>
-            </span>
+            <Meta icon={FolderKanban} label="Project">
+              {report.projectName || "General Retainer"}
+            </Meta>
+            <Meta icon={UserCircle2} label="Owner">
+              {report.owner || "Marcus Reid"}
+            </Meta>
           </div>
 
           {report.summary ? (
-            <p className="max-w-3xl text-sm leading-relaxed text-slate-600">
+            <p className="mt-3 line-clamp-2 max-w-2xl text-sm leading-relaxed text-slate-600">
               {report.summary}
             </p>
           ) : null}
         </div>
 
-        {/* Primary Report Actions: Rename, Publish/Unpublish, Open */}
+        {/* Actions */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => onRename(report)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+            className={btnSecondary}
           >
-            <Pencil className="h-3.5 w-3.5 text-slate-400" />
+            <Pencil className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             Rename
           </button>
 
           <button
             type="button"
             onClick={() => onTogglePublish(report)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+            className={`${btnBase} border px-3 py-2 ${
               isPublished
                 ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
                 : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -118,12 +157,12 @@ export function ReportCard({
           >
             {isPublished ? (
               <>
-                <Undo2 className="h-3.5 w-3.5" />
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Unpublish
               </>
             ) : (
               <>
-                <Send className="h-3.5 w-3.5" />
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 Publish
               </>
             )}
@@ -133,89 +172,104 @@ export function ReportCard({
             <button
               type="button"
               onClick={() => onOpen(report)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-600"
+              className={openClasses}
             >
-              <span>Open</span>
-              <ExternalLink className="h-3.5 w-3.5" />
+              Open
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           ) : (
-            <Link
-              to={reportRoute}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-600"
-            >
-              <span>Open</span>
-              <ExternalLink className="h-3.5 w-3.5" />
+            <Link to={reportRoute} className={openClasses}>
+              Open
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </Link>
           )}
         </div>
       </div>
 
-      {/* Client Preview URL Strip with Copy Link, Preview as Client, New Link */}
-      <div className="mt-5 flex flex-col gap-3 rounded-xl border border-slate-200/80 bg-slate-50/90 p-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
-          <Globe className="h-4 w-4 shrink-0 text-indigo-500" />
-          <span className="shrink-0 font-semibold text-slate-600">
-            Client Preview URL:
-          </span>
-          <code className="truncate rounded-md bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 ring-1 ring-slate-200">
-            {previewUrl}
-          </code>
+      {/* Metrics */}
+      <div className="border-t border-slate-100 px-5 py-4 sm:px-6">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-slate-500">
+            <span className="font-semibold text-slate-800 tabular-nums">
+              {stats.totalEntries}
+            </span>{" "}
+            deliverables: {stats.reelsCount} Reels, {stats.staticCount} Static
+          </p>
+
+          {onEditTotals ? (
+            <button
+              type="button"
+              onClick={() => onEditTotals(report)}
+              className={`${btnBase} px-2.5 py-1 text-indigo-700 hover:bg-indigo-50`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              Edit totals
+              {hasTotalOverrides ? (
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                  Edited
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+        </div>
+
+        <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          {metrics.map((m) => (
+            <Stat key={m.label} label={m.label} value={m.value} />
+          ))}
+        </dl>
+      </div>
+
+      {/* Client link */}
+      <div className="flex flex-col gap-3 rounded-b-2xl border-t border-slate-100 bg-slate-50/70 px-5 py-3.5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <Globe
+            className={`h-4 w-4 shrink-0 ${
+              isPublished ? "text-emerald-500" : "text-slate-400"
+            }`}
+            aria-hidden="true"
+          />
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-slate-500">
+              {isPublished ? "Client link is live" : "Client link (not published yet)"}
+            </p>
+            <code className="block truncate font-mono text-xs text-slate-700">
+              {previewUrl}
+            </code>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => onCopyLink(report)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100"
+            className={btnSecondary}
           >
-            <Copy className="h-3.5 w-3.5 text-slate-400" />
-            Copy Link
+            <Copy className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+            Copy link
           </button>
-
           <button
             type="button"
             onClick={() => onPreviewClient(report)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-100"
+            className={`${btnBase} border border-indigo-200 bg-indigo-50 px-3 py-2 text-indigo-700 hover:bg-indigo-100`}
           >
-            <Eye className="h-3.5 w-3.5" />
-            Preview as Client
+            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            Preview as client
           </button>
-
           <button
             type="button"
             onClick={() => onNewLink(report)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100"
+            className={btnSecondary}
           >
-            <RefreshCw className="h-3.5 w-3.5 text-slate-400" />
-            New Link
+            <RefreshCw className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+            New link
           </button>
         </div>
       </div>
 
-      {/* Quick Engagement Footer */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-        <div className="flex flex-wrap items-center gap-4 tabular-nums">
-          <span>
-            <strong className="font-semibold text-slate-800">
-              {stats.totalEntries}
-            </strong>{" "}
-            deliverables ({stats.reelsCount} Reels · {stats.staticCount} Static)
-          </span>
-          <span>
-            <strong className="font-semibold text-slate-800">
-              {formatMetric(stats.totalViews)}
-            </strong>{" "}
-            views
-          </span>
-          <span>
-            <strong className="font-semibold text-slate-800">
-              {formatMetric(stats.totalLikes)}
-            </strong>{" "}
-            likes
-          </span>
-        </div>
-        <span>Updated {formatDateTime(report.updatedAt)}</span>
-      </div>
+      <p className="px-5 pb-3.5 pt-2.5 text-right text-[11px] text-slate-400 sm:px-6">
+        Updated {formatDateTime(report.updatedAt)}
+      </p>
     </article>
   );
 }

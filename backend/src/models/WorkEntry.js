@@ -114,6 +114,38 @@ const workEntrySchema = new mongoose.Schema(
       type: Number,
       default: null,
     },
+    // Optional Super Admin metric overrides — original imported fields remain untouched
+    metricOverrides: {
+      views: {
+        type: Number,
+        default: null,
+        min: 0,
+      },
+      likes: {
+        type: Number,
+        default: null,
+        min: 0,
+      },
+      shares: {
+        type: Number,
+        default: null,
+        min: 0,
+      },
+      comments: {
+        type: Number,
+        default: null,
+        min: 0,
+      },
+      updatedAt: {
+        type: Date,
+        default: null,
+      },
+      updatedBy: {
+        type: String,
+        trim: true,
+        default: null,
+      },
+    },
     status: {
       type: String,
       enum: ["Published", "Approved", "In Review", "Scheduled", "Completed"],

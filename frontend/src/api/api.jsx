@@ -221,11 +221,10 @@ function enrichClient(client, reports) {
   const totalViews = clientReports.reduce(
     (sum, report) =>
       sum +
-      (report.entries || []).reduce(
-        (entrySum, entry) =>
-          entrySum + (typeof entry.views === "number" ? entry.views : 0),
-        0
-      ),
+      (report.entries || []).reduce((entrySum, rawEntry) => {
+        const entry = normalizeEntry(rawEntry);
+        return entrySum + (typeof entry.views === "number" ? entry.views : 0);
+      }, 0),
     0
   );
   return {
@@ -237,21 +236,91 @@ function enrichClient(client, reports) {
   };
 }
 
+function coerceMetricValue(val) {
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    return Math.trunc(val);
+  }
+  return null;
+}
+
 function normalizeEntry(entry) {
+  const hasServerOrig =
+    entry?.originalMetrics && typeof entry.originalMetrics === "object";
+  const overrides = entry?.metricOverrides || {};
+  const originalMetrics = {
+    views: coerceMetricValue(
+      hasServerOrig ? entry.originalMetrics.views : entry?.views
+    ),
+    likes: coerceMetricValue(
+      hasServerOrig ? entry.originalMetrics.likes : entry?.likes
+    ),
+    shares: coerceMetricValue(
+      hasServerOrig ? entry.originalMetrics.shares : entry?.shares
+    ),
+    comments: coerceMetricValue(
+      hasServerOrig ? entry.originalMetrics.comments : entry?.comments
+    ),
+  };
+  const metricOverrides = {
+    views: coerceMetricValue(overrides.views),
+    likes: coerceMetricValue(overrides.likes),
+    shares: coerceMetricValue(overrides.shares),
+    comments: coerceMetricValue(overrides.comments),
+    updatedAt: overrides.updatedAt || null,
+    updatedBy: overrides.updatedBy || null,
+  };
+  const resolveField = (field) => {
+    if (hasServerOrig) return coerceMetricValue(entry[field]);
+    return metricOverrides[field] !== null
+      ? metricOverrides[field]
+      : originalMetrics[field];
+  };
+
   return {
     ...entry,
     id: entry.id || String(entry._id || ""),
     url: entry.postUrl || entry.url || "",
     postUrl: entry.postUrl || entry.url || "",
-    views: typeof entry.views === "number" ? entry.views : null,
-    likes: typeof entry.likes === "number" ? entry.likes : null,
-    shares: typeof entry.shares === "number" ? entry.shares : null,
-    comments: typeof entry.comments === "number" ? entry.comments : null,
+    views: resolveField("views"),
+    likes: resolveField("likes"),
+    shares: resolveField("shares"),
+    comments: resolveField("comments"),
+    originalMetrics,
+    metricOverrides,
+  };
+}
+
+function applyReportTotalOverrides(baseStats, overrides = {}) {
+  const pick = (field) => {
+    const val = overrides?.[field];
+    return typeof val === "number" && Number.isFinite(val)
+      ? Math.trunc(val)
+      : baseStats?.[field] ?? null;
+  };
+  return {
+    ...baseStats,
+    totalViews: pick("totalViews"),
+    totalLikes: pick("totalLikes"),
+    totalComments: pick("totalComments"),
+    totalShares: pick("totalShares"),
   };
 }
 
 function normalizeReport(report) {
   if (!report) return null;
+  const normalizedEntries = Array.isArray(report.entries)
+    ? report.entries.map(normalizeEntry)
+    : undefined;
+  const overrides = report.metricOverrides || null;
+  const calculatedStats =
+    report.calculatedStats ||
+    (normalizedEntries ? calculateReportStats(normalizedEntries) : report.stats);
+  const stats = report.stats
+    ? report.stats
+    : calculatedStats
+      ? applyReportTotalOverrides(calculatedStats, overrides)
+      : undefined;
+
   return {
     ...report,
     id: report.id || String(report._id || ""),
@@ -260,9 +329,10 @@ function normalizeReport(report) {
       ? String(report.periodStart).slice(0, 10)
       : "",
     periodEnd: report.periodEnd ? String(report.periodEnd).slice(0, 10) : "",
-    entries: Array.isArray(report.entries)
-      ? report.entries.map(normalizeEntry)
-      : undefined,
+    entries: normalizedEntries,
+    calculatedStats,
+    stats,
+    metricOverrides: overrides,
   };
 }
 
@@ -536,6 +606,235 @@ export const reportsApi = {
     );
     return this.update(clientId, reportId, { entries: nextEntries });
   },
+
+  async updateEntryMetrics(clientId, reportId, entryId, metricsPayload = {}) {
+    if (!IS_MOCK_MODE) {
+      const { data } = await apiClient.patch(
+        `/clients/${clientId}/reports/${reportId}/entries/${entryId}/metrics`,
+        metricsPayload,
+        {
+          headers: {
+            "x-admin-role": "super_admin",
+            "x-admin-actor": "Super Admin",
+          },
+        }
+      );
+      return normalizeEntry(data.entry);
+    }
+
+    const store = readStore();
+    const repIndex = store.reports.findIndex(
+      (r) => r.id === reportId && r.clientId === clientId
+    );
+    if (repIndex === -1) {
+      throw new Error("Work report not found");
+    }
+    const report = store.reports[repIndex];
+    const entries = Array.isArray(report.entries) ? [...report.entries] : [];
+    const entryIndex = entries.findIndex((e) => e.id === entryId);
+    if (entryIndex === -1) {
+      throw new Error("Work entry not found");
+    }
+
+    const existing = entries[entryIndex];
+    const currentOverrides = existing.metricOverrides || {};
+    const nextOverrides = {
+      views: coerceMetricValue(currentOverrides.views),
+      likes: coerceMetricValue(currentOverrides.likes),
+      shares: coerceMetricValue(currentOverrides.shares),
+      comments: coerceMetricValue(currentOverrides.comments),
+      updatedAt: new Date().toISOString(),
+      updatedBy: "super_admin",
+    };
+
+    for (const field of ["views", "likes", "shares", "comments"]) {
+      if (
+        Object.prototype.hasOwnProperty.call(metricsPayload, field) &&
+        metricsPayload[field] !== undefined
+      ) {
+        const val = metricsPayload[field];
+        nextOverrides[field] =
+          val === null || val === "" ? null : Math.trunc(Number(val));
+      }
+    }
+
+    const anyOverride = ["views", "likes", "shares", "comments"].some(
+      (field) => nextOverrides[field] !== null
+    );
+    if (!anyOverride) {
+      nextOverrides.updatedAt = null;
+      nextOverrides.updatedBy = null;
+    }
+
+    entries[entryIndex] = {
+      ...existing,
+      metricOverrides: nextOverrides,
+    };
+    store.reports[repIndex] = {
+      ...report,
+      entries,
+      updatedAt: new Date().toISOString(),
+    };
+    writeStore(store);
+    return normalizeEntry(entries[entryIndex]);
+  },
+
+  async updateTotals(clientId, reportId, totalsPayload = {}) {
+    if (!IS_MOCK_MODE) {
+      const { data } = await apiClient.patch(
+        `/clients/${clientId}/reports/${reportId}/totals`,
+        totalsPayload,
+        {
+          headers: {
+            "x-admin-role": "super_admin",
+            "x-admin-actor": "Super Admin",
+          },
+        }
+      );
+      return normalizeReport(data.report);
+    }
+
+    const store = readStore();
+    const repIndex = store.reports.findIndex(
+      (r) => r.id === reportId && r.clientId === clientId
+    );
+    if (repIndex === -1) {
+      throw new Error("Work report not found");
+    }
+
+    const report = store.reports[repIndex];
+    const currentOverrides = report.metricOverrides || {};
+    const nextOverrides = {
+      totalViews: coerceMetricValue(currentOverrides.totalViews),
+      totalLikes: coerceMetricValue(currentOverrides.totalLikes),
+      totalComments: coerceMetricValue(currentOverrides.totalComments),
+      totalShares: coerceMetricValue(currentOverrides.totalShares),
+      updatedAt: new Date().toISOString(),
+      updatedBy: "super_admin",
+    };
+
+    for (const field of [
+      "totalViews",
+      "totalLikes",
+      "totalComments",
+      "totalShares",
+    ]) {
+      if (
+        Object.prototype.hasOwnProperty.call(totalsPayload, field) &&
+        totalsPayload[field] !== undefined
+      ) {
+        const val = totalsPayload[field];
+        nextOverrides[field] =
+          val === null || val === "" ? null : Math.trunc(Number(val));
+      }
+    }
+
+    const anyOverride = [
+      "totalViews",
+      "totalLikes",
+      "totalComments",
+      "totalShares",
+    ].some((field) => nextOverrides[field] !== null);
+    if (!anyOverride) {
+      nextOverrides.updatedAt = null;
+      nextOverrides.updatedBy = null;
+    }
+
+    const updated = {
+      ...report,
+      metricOverrides: nextOverrides,
+      updatedAt: new Date().toISOString(),
+    };
+    store.reports[repIndex] = updated;
+    writeStore(store);
+    return normalizeReport(clone(updated));
+  },
+
+  async refreshEntryMetrics(clientId, reportId, entryId) {
+    if (!IS_MOCK_MODE) {
+      const { data } = await apiClient.post(
+        `/clients/${clientId}/reports/${reportId}/entries/${entryId}/refresh`,
+        {},
+        {
+          headers: {
+            "x-admin-role": "super_admin",
+            "x-admin-actor": "Super Admin",
+          },
+        }
+      );
+      return {
+        ...data,
+        entry: data.entry ? normalizeEntry(data.entry) : null,
+        report: data.report ? normalizeReport(data.report) : null,
+      };
+    }
+
+    const store = readStore();
+    const entry = store.entries.find(
+      (e) => e.id === entryId && e.reportId === reportId && e.clientId === clientId
+    );
+    if (!entry) throw new Error("Work entry not found");
+    const now = new Date().toISOString();
+    entry.fetchedAt = now;
+    entry.lastUpdatedAt = now;
+    entry.dataSource = entry.dataSource || "Frontend Mock Mode";
+    writeStore(store);
+    const report = store.reports.find((r) => r.id === reportId && r.clientId === clientId);
+    return {
+      success: true,
+      refreshed: true,
+      updated: true,
+      entry: normalizeEntry(clone(entry)),
+      report: report ? normalizeReport(clone(report)) : null,
+    };
+  },
+
+  async refreshEligibleMetrics(clientId, reportId, payload = {}) {
+    if (!IS_MOCK_MODE) {
+      const { data } = await apiClient.post(
+        `/clients/${clientId}/reports/${reportId}/entries/refresh`,
+        payload,
+        {
+          headers: {
+            "x-admin-role": "super_admin",
+            "x-admin-actor": "Super Admin",
+          },
+        }
+      );
+      return {
+        ...data,
+        entries: Array.isArray(data.entries)
+          ? data.entries.map(normalizeEntry)
+          : [],
+        report: data.report ? normalizeReport(data.report) : null,
+      };
+    }
+
+    const store = readStore();
+    const now = new Date().toISOString();
+    const matching = store.entries
+      .filter((e) => e.reportId === reportId && e.clientId === clientId)
+      .slice(0, payload.limit || 20);
+    for (const entry of matching) {
+      entry.fetchedAt = now;
+      entry.lastUpdatedAt = now;
+    }
+    writeStore(store);
+    const report = store.reports.find((r) => r.id === reportId && r.clientId === clientId);
+    return {
+      success: true,
+      processed: matching.length,
+      updatedCount: matching.length,
+      unavailableCount: 0,
+      failedCount: 0,
+      totalEligible: matching.length,
+      remainingEligible: 0,
+      hasMore: false,
+      nextAfterId: null,
+      entries: matching.map((e) => normalizeEntry(clone(e))),
+      report: report ? normalizeReport(clone(report)) : null,
+    };
+  },
 };
 
 export const importsApi = {
@@ -782,7 +1081,13 @@ export const publicReportsApi = {
         reel: allEntries.filter((e) => e.category === "Reel").length,
         staticPost: allEntries.filter((e) => e.category === "Static Post").length,
       },
-      stats: calculateReportStats(filtered),
+      stats:
+        category === "All" && !dateFrom && !dateTo
+          ? applyReportTotalOverrides(
+              calculateReportStats(filtered),
+              normalized.metricOverrides
+            )
+          : calculateReportStats(filtered),
     };
   },
 

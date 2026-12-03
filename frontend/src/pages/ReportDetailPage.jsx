@@ -9,6 +9,7 @@ import {
 } from "../api/api";
 import { AddWorkModal } from "../components/AddWorkModal";
 import { AppLayout } from "../components/AppLayout";
+import { EditTotalsModal } from "../components/EditTotalsModal";
 import { ImportProgressPanel } from "../components/ImportProgressPanel";
 import { RenameReportModal } from "../components/RenameReportModal";
 import { ReportCard } from "../components/ReportCard";
@@ -49,8 +50,13 @@ export function ReportDetailPage() {
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [addWorkOpen, setAddWorkOpen] = useState(false);
+  const [editTotalsOpen, setEditTotalsOpen] = useState(false);
+  const [refreshingEntryId, setRefreshingEntryId] = useState(null);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const [refreshProgress, setRefreshProgress] = useState(null);
 
   const lastSuccessfulCountRef = useRef(0);
+  const refreshCancelRef = useRef(false);
   const loading = loadedKey !== routeKey;
   const isEntriesLoading =
     entriesState.manualLoading ||
@@ -136,6 +142,7 @@ export function ReportDetailPage() {
       });
     return () => {
       active = false;
+      refreshCancelRef.current = true;
     };
   }, [clientId, reportId, routeKey]);
 
@@ -410,6 +417,136 @@ export function ReportDetailPage() {
     }
   }
 
+  async function handleSaveReportTotals(targetReport, totalsPayload) {
+    const updated = await reportsApi.updateTotals(
+      clientId,
+      targetReport.id,
+      totalsPayload
+    );
+    setReport((prev) => ({ ...prev, ...updated }));
+    showToast("Totals updated", "success", "Report summary totals updated.");
+  }
+
+  async function handleRefreshEntry(entry) {
+    if (!entry?.id || refreshingEntryId || refreshingAll) return;
+    setRefreshingEntryId(entry.id);
+    try {
+      const res = await reportsApi.refreshEntryMetrics(
+        clientId,
+        reportId,
+        entry.id
+      );
+      if (res.entry) {
+        setEntriesState((prev) => ({
+          ...prev,
+          entries: prev.entries.map((item) =>
+            item.id === res.entry.id ? res.entry : item
+          ),
+        }));
+      }
+      if (res.report) {
+        setReport((prev) => ({ ...prev, ...res.report }));
+      }
+      if (res.refreshed) {
+        showToast(
+          "Views & metrics refreshed",
+          "success",
+          res.entry?.category === "Reel" && typeof res.entry?.views === "number"
+            ? `${res.entry.page || res.entry.pagePostId}: ${res.entry.views.toLocaleString("en-US")} views`
+            : `${res.entry?.page || res.entry?.pagePostId || "Deliverable"} updated from ${res.entry?.dataSource || "source"}.`
+        );
+      } else {
+        showToast(
+          "Could not refresh metrics",
+          "error",
+          res.message || "Existing metrics were preserved."
+        );
+      }
+    } catch (err) {
+      showToast("Failed to refresh metrics", "error", err.message);
+    } finally {
+      setRefreshingEntryId(null);
+    }
+  }
+
+  async function handleRefreshAllEligible() {
+    if (refreshingAll || refreshingEntryId) return;
+    refreshCancelRef.current = false;
+    setRefreshingAll(true);
+    setRefreshProgress({ processed: 0, totalEligible: null });
+
+    let afterId = null;
+    let hasMore = true;
+    let totalProcessed = 0;
+    let totalUpdated = 0;
+    let totalUnavailable = 0;
+    let totalFailed = 0;
+    let totalEligible = null;
+    let latestRemaining = 0;
+
+    try {
+      while (hasMore && !refreshCancelRef.current) {
+        const res = await reportsApi.refreshEligibleMetrics(
+          clientId,
+          reportId,
+          {
+            category: category === "All" ? "Reel" : category,
+            limit: 25,
+            afterId,
+          }
+        );
+
+        if (Array.isArray(res.entries) && res.entries.length > 0) {
+          const updatedMap = new Map(res.entries.map((item) => [item.id, item]));
+          setEntriesState((prev) => ({
+            ...prev,
+            entries: prev.entries.map((item) => updatedMap.get(item.id) || item),
+          }));
+        }
+        if (res.report) {
+          setReport((prev) => ({ ...prev, ...res.report }));
+        }
+
+        totalProcessed += res.processed || 0;
+        totalUpdated += res.updatedCount || 0;
+        totalUnavailable += res.unavailableCount || 0;
+        totalFailed += res.failedCount || 0;
+        if (typeof res.totalEligible === "number") {
+          totalEligible = res.totalEligible;
+        }
+        if (typeof res.remainingEligible === "number") {
+          latestRemaining = res.remainingEligible;
+        }
+
+        setRefreshProgress({
+          processed: totalProcessed,
+          totalEligible,
+        });
+
+        hasMore = Boolean(res.hasMore && res.nextAfterId);
+        afterId = res.nextAfterId || null;
+
+        if (!res.processed) break;
+        if (hasMore && !refreshCancelRef.current) {
+          await new Promise((resolve) => window.setTimeout(resolve, 150));
+        }
+      }
+
+      const stoppedEarly = refreshCancelRef.current;
+      showToast(
+        stoppedEarly ? "Views refresh stopped" : "Views refresh completed",
+        totalFailed > 0 && totalUpdated === 0 ? "info" : "success",
+        `Processed ${totalProcessed.toLocaleString("en-US")}: ${totalUpdated.toLocaleString("en-US")} with Views, ${totalUnavailable.toLocaleString("en-US")} unavailable on platform, ${totalFailed.toLocaleString("en-US")} failed (${latestRemaining.toLocaleString("en-US")} Reels still without Views).`
+      );
+    } catch (err) {
+      showToast("Batch refresh failed", "error", err.message);
+    } finally {
+      setRefreshingAll(false);
+      setRefreshProgress(null);
+      refreshCancelRef.current = false;
+    }
+  }
+
   async function handleServerExport(filters) {
     try {
       const blob = await reportsApi.exportEntriesCsv(clientId, reportId, filters);
@@ -492,6 +629,7 @@ export function ReportDetailPage() {
             onPreviewClient={(rep) => openClientPreviewTab(rep.publicToken)}
             onNewLink={handleNewLink}
             onOpen={handleOpenAction}
+            onEditTotals={() => setEditTotalsOpen(true)}
           />
 
           <ImportProgressPanel
@@ -520,6 +658,14 @@ export function ReportDetailPage() {
             onAddWork={() => setAddWorkOpen(true)}
             onDeleteSelected={handleDeleteSelected}
             onServerExport={!IS_MOCK_MODE ? handleServerExport : null}
+            onRefreshEntry={handleRefreshEntry}
+            onRefreshAll={handleRefreshAllEligible}
+            onCancelRefreshAll={() => {
+              refreshCancelRef.current = true;
+            }}
+            refreshingEntryId={refreshingEntryId}
+            refreshingAll={refreshingAll}
+            refreshProgress={refreshProgress}
             onExported={(count) =>
               showToast("CSV exported", "success", `${count} deliverables exported.`)
             }
@@ -537,6 +683,12 @@ export function ReportDetailPage() {
         isOpen={addWorkOpen}
         onClose={() => setAddWorkOpen(false)}
         onSubmitImport={handleSubmitImport}
+      />
+
+      <EditTotalsModal
+        report={editTotalsOpen ? report : null}
+        onClose={() => setEditTotalsOpen(false)}
+        onSave={handleSaveReportTotals}
       />
     </AppLayout>
   );
