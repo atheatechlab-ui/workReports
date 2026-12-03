@@ -1,52 +1,5 @@
 import { reportService as defaultReportService } from "../services/reportService.js";
-import { env } from "../config/env.js";
-
-export function requireSuperAdmin(req, res, next) {
-  if (req.headers["x-preview-token"] || req.query?.token) {
-    return res.status(403).json({
-      success: false,
-      message:
-        "Forbidden: client preview access is not permitted to edit metrics.",
-    });
-  }
-
-  if (env.internalApiKey) {
-    const bearer = String(req.headers.authorization || "");
-    const bearerToken = bearer.toLowerCase().startsWith("bearer ")
-      ? bearer.slice(7).trim()
-      : "";
-    const providedKey = String(
-      req.headers["x-internal-api-key"] || bearerToken || ""
-    ).trim();
-    if (!providedKey || providedKey !== env.internalApiKey) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized: valid admin API credential required.",
-      });
-    }
-  }
-
-  const role = String(req.user?.role || req.headers["x-admin-role"] || "")
-    .trim()
-    .toLowerCase();
-
-  if (role !== "super_admin") {
-    return res.status(403).json({
-      success: false,
-      message: "Forbidden: Super Admin access is required to edit metrics.",
-    });
-  }
-
-  req.adminActor =
-    String(
-      req.user?.email ||
-        req.user?.name ||
-        req.headers["x-admin-actor"] ||
-        "super_admin"
-    ).trim() || "super_admin";
-
-  return next();
-}
+export { requireSuperAdmin } from "../middleware/authMiddleware.js";
 
 export function createWorkEntriesController(service = defaultReportService) {
   return {

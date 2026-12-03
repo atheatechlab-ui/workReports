@@ -15,6 +15,7 @@ import { RenameReportModal } from "../components/RenameReportModal";
 import { ReportCard } from "../components/ReportCard";
 import { WorkEntriesTable } from "../components/WorkEntriesTable";
 import { useToast } from "../hooks/useToast";
+import { useAuth } from "../hooks/useAuth";
 import {
   copyClientReportLink,
   openClientPreviewTab,
@@ -23,6 +24,8 @@ import {
 export function ReportDetailPage() {
   const { clientId, reportId } = useParams();
   const { showToast } = useToast();
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === "super_admin";
   const routeKey = `${clientId}:${reportId}`;
 
   const [loadedKey, setLoadedKey] = useState(null);
@@ -629,7 +632,7 @@ export function ReportDetailPage() {
             onPreviewClient={(rep) => openClientPreviewTab(rep.publicToken)}
             onNewLink={handleNewLink}
             onOpen={handleOpenAction}
-            onEditTotals={() => setEditTotalsOpen(true)}
+            onEditTotals={isSuperAdmin ? () => setEditTotalsOpen(true) : null}
           />
 
           <ImportProgressPanel
@@ -658,11 +661,15 @@ export function ReportDetailPage() {
             onAddWork={() => setAddWorkOpen(true)}
             onDeleteSelected={handleDeleteSelected}
             onServerExport={!IS_MOCK_MODE ? handleServerExport : null}
-            onRefreshEntry={handleRefreshEntry}
-            onRefreshAll={handleRefreshAllEligible}
-            onCancelRefreshAll={() => {
-              refreshCancelRef.current = true;
-            }}
+            onRefreshEntry={isSuperAdmin ? handleRefreshEntry : null}
+            onRefreshAll={isSuperAdmin ? handleRefreshAllEligible : null}
+            onCancelRefreshAll={
+              isSuperAdmin
+                ? () => {
+                    refreshCancelRef.current = true;
+                  }
+                : null
+            }
             refreshingEntryId={refreshingEntryId}
             refreshingAll={refreshingAll}
             refreshProgress={refreshProgress}

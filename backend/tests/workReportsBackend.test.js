@@ -431,6 +431,34 @@ function createMemoryModel(name, uniqueKeys = []) {
   };
 }
 
+function createTestLegacyAuthMiddleware() {
+  return {
+    requireAuth(req, _res, next) {
+      const role = String(req.headers["x-admin-role"] || "member").trim().toLowerCase();
+      req.user = {
+        uid: "test-legacy-uid",
+        email: "legacy-test@workreports.local",
+        name: "Legacy Test",
+        role,
+        emailVerified: true,
+        provider: "password",
+      };
+      next();
+    },
+    requireSuperAdmin(req, res, next) {
+      if (req.headers["x-preview-token"] || req.query?.token) {
+        return res.status(403).json({ success: false, message: "Forbidden preview access" });
+      }
+      const role = String(req.headers["x-admin-role"] || "").trim().toLowerCase();
+      if (role !== "super_admin") {
+        return res.status(403).json({ success: false, message: "Forbidden" });
+      }
+      req.adminActor = String(req.headers["x-admin-actor"] || "super_admin");
+      return next();
+    },
+  };
+}
+
 function createTestEnvironment(metaFetcherOverride = null) {
   const models = {
     Client: createMemoryModel("Client"),
@@ -440,6 +468,7 @@ function createTestEnvironment(metaFetcherOverride = null) {
     ImportJob: createMemoryModel("ImportJob"),
     ImportJobItem: createMemoryModel("ImportJobItem"),
     FailedImportItem: createMemoryModel("FailedImportItem"),
+    User: createMemoryModel("User", [["uid"]]),
   };
 
   const enqueuedJobIds = [];
@@ -466,7 +495,11 @@ function createTestEnvironment(metaFetcherOverride = null) {
     maxUrls: 20000,
   });
 
-  const app = createApp({ reportService, importService });
+  const app = createApp({
+    reportService,
+    importService,
+    authMiddleware: createTestLegacyAuthMiddleware(),
+  });
 
   return {
     models,
@@ -2549,6 +2582,14 @@ test("Instagram Step 2 fallback recovers omitted comments/views, Facebook extrac
             </html>`,
           };
         }
+        if (url.includes("/reel_ig/reels/")) {
+          return {
+            status: 200,
+            data: `<html>
+              <script type="application/json">{"xdt_api__v1__clips__user__connection_v2":{"edges":[{"node":{"media":{"code":"OtherGridReel","play_count":99999}}},{"node":{"media":{"code":"ReelPartial1","play_count":14200,"product_type":"clips"}}}],"page_info":{"has_next_page":false}}}</script>
+            </html>`,
+          };
+        }
         if (url.includes("/reel/ReelPartial1/")) {
           return {
             status: 200,
@@ -2586,7 +2627,8 @@ test("Instagram Step 2 fallback recovers omitted comments/views, Facebook extrac
     postUrl: "https://www.instagram.com/reel/ReelPartial1/",
     inferredCategory: "Reel",
   });
-  assert.equal(igReel.views, 9800);
+  assert.equal(igReel.views, 14200);
+  assert.equal(igReel.dataSource, "Instagram Reels Grid Live Data");
   assert.equal(igReel.likes, 42);
   assert.equal(igReel.comments, 5);
 
@@ -2644,6 +2686,7 @@ test("Instagram Step 2 fallback recovers omitted comments/views, Facebook extrac
   const app = createApp({
     reportService: env.reportService,
     importService: createImportService({}),
+    authMiddleware: createTestLegacyAuthMiddleware(),
   });
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3290,6 +3333,7 @@ test("Report-level aggregate metricOverrides (Edit Totals) persist separately, u
   const app = createApp({
     reportService: env.reportService,
     importService: createImportService({}),
+    authMiddleware: createTestLegacyAuthMiddleware(),
   });
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3643,6 +3687,7 @@ test("POST entry & batch refresh endpoints update live metrics cleanly, preserve
   const app = createApp({
     reportService: refreshSvc,
     importService: createImportService({}),
+    authMiddleware: createTestLegacyAuthMiddleware(),
   });
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3801,4 +3846,504 @@ test("POST entry & batch refresh endpoints update live metrics cleanly, preserve
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("Firebase Auth middleware protects internal and Super Admin APIs with strict 401/403 enforcement, keeps public share links open, and prevents client role escalation", async () => {
+  const { resolveFirebaseProjectId, verifyFirebaseIdToken } = await import(
+    "../src/config/firebaseAdmin.js"
+  );
+  // Real Firebase Admin config reuses existing VITE_FIREBASE_PROJECT_ID and rejects forged tokens cryptographically
+  assert.ok(resolveFirebaseProjectId(), "Firebase project ID should resolve from existing env");
+  await assert.rejects(
+    () => verifyFirebaseIdToken("forged.invalid.jwt"),
+    (err) => Boolean(err?.code)
+  );
+
+  const env = createTestEnvironment();
+  const client = await env.reportService.createClient({ name: "Auth Security Client" });
+  const report = await env.reportService.createReport(client.id, {
+    title: "Protected Report",
+    status: "Published",
+  });
+  const entry = await env.models.WorkEntry.create({
+    clientId: new mongoose.Types.ObjectId(client.id),
+    reportId: new mongoose.Types.ObjectId(report.id),
+    postUrl: "https://www.instagram.com/reel/AuthReel1/",
+    normalizedUrl: "https://instagram.com/reel/AuthReel1/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Auth Reel",
+    date: "2026-12-03",
+    views: 500,
+    likes: 20,
+    comments: 2,
+    shares: null,
+    status: "Published",
+  });
+
+  const tokenDirectory = {
+    "tok-new-user": {
+      uid: "uid-new-user",
+      email: "newuser@example.com",
+      email_verified: false,
+      name: "New User",
+      firebase: { sign_in_provider: "password" },
+    },
+    "tok-google-user": {
+      uid: "uid-google-user",
+      email: "googleuser@example.com",
+      email_verified: true,
+      name: "Google Member",
+      picture: "https://lh3.googleusercontent.com/a/avatar",
+      firebase: { sign_in_provider: "google.com" },
+    },
+    "tok-spoof-unverified-admin": {
+      uid: "uid-attacker-unverified",
+      email: "boss@company.com",
+      email_verified: false, // Unverified signup must NEVER match SUPER_ADMIN_EMAILS allowlist!
+      name: "Unverified Attacker",
+      firebase: { sign_in_provider: "password" },
+    },
+    "tok-verified-super-admin": {
+      uid: "uid-super-admin",
+      email: "boss@company.com",
+      email_verified: true,
+      name: "Verified Super Admin",
+      firebase: { sign_in_provider: "google.com" },
+    },
+    "tok-claim-super-admin": {
+      uid: "uid-claim-admin",
+      email: "claimadmin@example.com",
+      email_verified: true,
+      role: "super_admin",
+      firebase: { sign_in_provider: "password" },
+    },
+  };
+
+  const app = createApp({
+    reportService: env.reportService,
+    importService: env.importService,
+    UserModel: env.models.User,
+    superAdminEmails: ["boss@company.com"],
+    verifyIdToken: async (token) => {
+      if (token === "tok-expired") {
+        const err = new Error("Firebase ID token has expired.");
+        err.code = "auth/id-token-expired";
+        throw err;
+      }
+      if (!tokenDirectory[token]) {
+        const err = new Error("Invalid ID token.");
+        err.code = "auth/argument-error";
+        throw err;
+      }
+      return tokenDirectory[token];
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    // 1. Public share links & health stay accessible without Authorization header
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+
+    const publicReportRes = await fetch(`${baseUrl}/client-reports/${report.publicToken}`);
+    assert.equal(publicReportRes.status, 200);
+    const publicJson = await publicReportRes.json();
+    assert.equal(publicJson.entries.length, 1);
+
+    const publicCsvRes = await fetch(`${baseUrl}/client-reports/${report.publicToken}/export`);
+    assert.equal(publicCsvRes.status, 200);
+
+    // 2. All internal protected APIs reject missing, invalid, and expired tokens with 401
+    for (const [method, endpoint] of [
+      ["GET", `${baseUrl}/auth/me`],
+      ["GET", `${baseUrl}/clients`],
+      ["POST", `${baseUrl}/clients`],
+      ["GET", `${baseUrl}/clients/${client.id}/reports`],
+      ["GET", `${baseUrl}/clients/${client.id}/reports/${report.id}/entries`],
+      ["GET", `${baseUrl}/clients/${client.id}/reports/${report.id}/imports`],
+      ["PATCH", `${baseUrl}/clients/${client.id}/reports/${report.id}/totals`],
+    ]) {
+      const missingRes = await fetch(endpoint, { method });
+      assert.equal(missingRes.status, 401, `Expected 401 for missing token on ${endpoint}`);
+
+      const invalidRes = await fetch(endpoint, {
+        method,
+        headers: { Authorization: "Bearer garbage-token" },
+      });
+      assert.equal(invalidRes.status, 401, `Expected 401 for invalid token on ${endpoint}`);
+
+      const expiredRes = await fetch(endpoint, {
+        method,
+        headers: { Authorization: "Bearer tok-expired" },
+      });
+      assert.equal(expiredRes.status, 401, `Expected 401 for expired token on ${endpoint}`);
+      const expJson = await expiredRes.json();
+      assert.equal(expJson.code, "AUTH_TOKEN_EXPIRED");
+    }
+
+    // 3. Preview token header cannot access internal APIs (403)
+    const previewInternalRes = await fetch(`${baseUrl}/clients`, {
+      headers: {
+        Authorization: "Bearer tok-verified-super-admin",
+        "x-preview-token": report.publicToken,
+      },
+    });
+    assert.equal(previewInternalRes.status, 403);
+
+    // 4. Newly signed-up email/password user gets role: "user", cannot escalate via payload or headers,
+    //    can read internal routes, and gets 403 on Super Admin APIs
+    const syncHackRes = await fetch(`${baseUrl}/auth/sync-profile`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-new-user",
+        "x-admin-role": "super_admin",
+      },
+      body: JSON.stringify({
+        name: "Updated Name",
+        role: "super_admin",
+        uid: "uid-super-admin",
+        email: "boss@company.com",
+      }),
+    });
+    assert.equal(syncHackRes.status, 200);
+    const syncHackJson = await syncHackRes.json();
+    assert.equal(syncHackJson.user.uid, "uid-new-user");
+    assert.equal(syncHackJson.user.role, "user");
+    assert.equal(syncHackJson.user.name, "Updated Name");
+
+    const userClientsRes = await fetch(`${baseUrl}/clients`, {
+      headers: { Authorization: "Bearer tok-new-user" },
+    });
+    assert.equal(userClientsRes.status, 200);
+
+    // Attempted Super Admin calls with spoofed headers MUST return 403!
+    const spoofTotals = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/totals`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-new-user",
+          "x-admin-role": "super_admin",
+        },
+        body: JSON.stringify({ totalViews: 999 }),
+      }
+    );
+    assert.equal(spoofTotals.status, 403);
+
+    const spoofEntryMetrics = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/entries/${entry._id}/metrics`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-google-user",
+          "x-admin-role": "super_admin",
+        },
+        body: JSON.stringify({ views: 999 }),
+      }
+    );
+    assert.equal(spoofEntryMetrics.status, 403);
+
+    const spoofRefresh = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/entries/refresh`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-google-user",
+        },
+        body: JSON.stringify({ limit: 5 }),
+      }
+    );
+    assert.equal(spoofRefresh.status, 403);
+
+    // 5. Unverified email matching SUPER_ADMIN_EMAILS must NOT be promoted
+    const unverifiedRes = await fetch(`${baseUrl}/auth/me`, {
+      headers: { Authorization: "Bearer tok-spoof-unverified-admin" },
+    });
+    assert.equal(unverifiedRes.status, 200);
+    assert.equal((await unverifiedRes.json()).user.role, "user");
+
+    // 6. Verified Super Admin (verified email allowlist OR Firebase custom claim) succeeds cleanly
+    const adminMeRes = await fetch(`${baseUrl}/auth/me`, {
+      headers: { Authorization: "Bearer tok-verified-super-admin" },
+    });
+    assert.equal(adminMeRes.status, 200);
+    assert.equal((await adminMeRes.json()).user.role, "super_admin");
+
+    const adminTotalsRes = await fetch(
+      `${baseUrl}/clients/${client.id}/reports/${report.id}/totals`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-claim-super-admin",
+        },
+        body: JSON.stringify({ totalViews: 123456 }),
+      }
+    );
+    assert.equal(adminTotalsRes.status, 200);
+    const adminTotalsJson = await adminTotalsRes.json();
+    assert.equal(adminTotalsJson.report.stats.totalViews, 123456);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Instagram Reels Grid extractor matches exact shortcodes, rejects embed video_view_count substitution, handles K/M abbreviations, duplicate Reels, private/inaccessible profiles, and login-gated grids while preserving Likes/Comments/overrides", async () => {
+  const {
+    InstagramGridService,
+    parseDisplayViewCount,
+    extractGridItemsFromJsonString,
+    matchInstagramGridReelByShortcode,
+  } = await import("../src/services/instagramGridService.js");
+  const { createReportService } = await import("../src/services/reportService.js");
+
+  // 1. Abbreviated vs exact view count parser
+  assert.deepEqual(parseDisplayViewCount("392"), {
+    views: 392,
+    precision: "exact",
+    rawText: "392",
+    note: "",
+  });
+  assert.deepEqual(parseDisplayViewCount("1,456"), {
+    views: 1456,
+    precision: "exact",
+    rawText: "1,456",
+    note: "",
+  });
+  const abbrK = parseDisplayViewCount("26.5K");
+  assert.equal(abbrK.views, 26500);
+  assert.equal(abbrK.precision, "abbreviated");
+  assert.equal(abbrK.rawText, "26.5K");
+  assert.match(abbrK.note, /abbreviated/i);
+
+  const abbrM = parseDisplayViewCount("1.2M");
+  assert.equal(abbrM.views, 1200000);
+  assert.equal(abbrM.precision, "abbreviated");
+
+  // 2. Exact structural JSON matching binds play_count strictly to its own code (never grid index)
+  const jsonPayload = JSON.stringify({
+    data: {
+      xdt_api__v1__clips__user__connection_v2: {
+        edges: [
+          { node: { media: { code: "GridFirst99", play_count: 99999, product_type: "clips" } } },
+          { node: { media: { code: "DfEgFZ4B7LN", play_count: 392, product_type: "clips" } } },
+        ],
+        page_info: { has_next_page: false, end_cursor: null },
+      },
+    },
+  });
+  const parsedGrid = extractGridItemsFromJsonString(jsonPayload);
+  assert.equal(matchInstagramGridReelByShortcode(parsedGrid.entries, "DfEgFZ4B7LN")?.views, 392);
+  assert.equal(matchInstagramGridReelByShortcode(parsedGrid.entries, "MissingCode99"), null);
+
+  // 3. Creator Grid fetching: duplicate caching, private/unavailable profiles, and login-gated cutoff
+  let creatorAFetches = 0;
+  const gridSvc = new InstagramGridService({
+    httpClient: {
+      async get(url) {
+        if (url.includes("/creator_a/reels/")) {
+          creatorAFetches += 1;
+          return {
+            status: 200,
+            data: `<html><script type="application/json">${JSON.stringify({
+              xdt_api__v1__clips__user__connection_v2: {
+                edges: [
+                  { node: { media: { code: "Other1", play_count: 50, product_type: "clips" } } },
+                  { node: { media: { code: "DfEgFZ4B7LN", play_count: 392, product_type: "clips" } } },
+                ],
+                page_info: { has_next_page: false, end_cursor: null },
+              },
+            })}</script></html>`,
+          };
+        }
+        if (url.includes("/private_user/reels/")) {
+          return { status: 200, data: '<html>{"is_private":true}</html>' };
+        }
+        if (url.includes("/missing_user/reels/")) {
+          const err = new Error("Not found");
+          err.response = { status: 404 };
+          throw err;
+        }
+        if (url.includes("/gated_user/reels/")) {
+          return {
+            status: 200,
+            data: `<html><script type="application/json">${JSON.stringify({
+              xdt_api__v1__clips__user__connection_v2: {
+                edges: [
+                  { node: { media: { code: "NewestOnly1", play_count: 8888, product_type: "clips" } } },
+                ],
+                page_info: { has_next_page: true, end_cursor: "CUR_1" },
+              },
+            })}</script></html>`,
+          };
+        }
+        return { status: 404, data: "" };
+      },
+    },
+    browserGridLoader: async (username, { initialEntries }) => {
+      if (username === "gated_user") {
+        return {
+          status: "login_gated",
+          entries: initialEntries,
+          loginGated: true,
+          reachedEnd: false,
+          sourceUrl: "https://www.instagram.com/gated_user/reels/",
+          reason: 'Instagram login gate ("See more posts") reached after 1 Reels.',
+        };
+      }
+      return {
+        status: "ok",
+        entries: initialEntries,
+        loginGated: false,
+        reachedEnd: true,
+        sourceUrl: `https://www.instagram.com/${username}/reels/`,
+        reason: "",
+      };
+    },
+  });
+
+  // Duplicate Reels referencing the same creator/shortcode hit grid once via cache
+  const g1 = await gridSvc.getReelGridViews({ username: "@creator_a", shortcode: "DfEgFZ4B7LN" });
+  const g2 = await gridSvc.getReelGridViews({ username: "creator_a", shortcode: "DfEgFZ4B7LN" });
+  assert.equal(g1.matched, true);
+  assert.equal(g1.views, 392);
+  assert.equal(g2.views, 392);
+  assert.equal(creatorAFetches, 1, "Creator grid should be cached across duplicate Reels");
+
+  // Missing Reel on accessible non-truncated grid
+  const gMissing = await gridSvc.getReelGridViews({ username: "creator_a", shortcode: "DoesNotExist" });
+  assert.equal(gMissing.matched, false);
+  assert.equal(gMissing.views, null);
+  assert.equal(gMissing.errorCode, "IG_GRID_REEL_NOT_FOUND");
+
+  // Private profile
+  const gPrivate = await gridSvc.getReelGridViews({ username: "private_user", shortcode: "AnyReel1" });
+  assert.equal(gPrivate.matched, false);
+  assert.equal(gPrivate.errorCode, "IG_PROFILE_PRIVATE");
+
+  // Unavailable/404 profile
+  const gUnavail = await gridSvc.getReelGridViews({ username: "missing_user", shortcode: "AnyReel2" });
+  assert.equal(gUnavail.matched, false);
+  assert.equal(gUnavail.errorCode, "IG_PROFILE_UNAVAILABLE");
+
+  // Login-gated grid stops cleanly & refuses to assign NewestOnly1's 8888 to OlderReel99!
+  const gGated = await gridSvc.getReelGridViews({ username: "gated_user", shortcode: "OlderReel99" });
+  assert.equal(gGated.matched, false);
+  assert.equal(gGated.views, null);
+  assert.equal(gGated.errorCode, "IG_GRID_LOGIN_GATED");
+
+  // 4. End-to-end MetaApiService + ReportService integration:
+  //    Uses Grid Views (392) over embed video_view_count (76), never assigns Grid Views to Static Posts,
+  //    retains existing valid DB Views on login-gated Reel, and never overwrites Likes/Comments/URLs/captions
+  const metaSvc = new MetaApiService({
+    instagramGridService: gridSvc,
+    publicHttpClient: {
+      async get(url) {
+        if (url.includes("/reel/DfEgFZ4B7LN/embed/captioned/")) {
+          return {
+            status: 200,
+            data: '<script>{"username":"creator_a","video_view_count":76,"edge_liked_by":{"count":2},"edge_media_to_comment":{"count":0},"product_type":"clips"}</script>',
+          };
+        }
+        if (url.includes("/reel/OlderReel99/embed/captioned/")) {
+          return {
+            status: 200,
+            data: '<script>{"username":"gated_user","video_view_count":45869,"edge_liked_by":{"count":3398},"edge_media_to_comment":{"count":21},"product_type":"clips"}</script>',
+          };
+        }
+        if (url.includes("/p/StaticCar1/embed/captioned/")) {
+          return {
+            status: 200,
+            data: '<script>{"__typename":"GraphSidecar","username":"creator_a","edge_liked_by":{"count":55},"edge_media_to_comment":{"count":4}}</script>',
+          };
+        }
+        return { status: 404, data: "" };
+      },
+    },
+  });
+
+  const env = createTestEnvironment();
+  const svc = createReportService({ ...env.models, metaApiService: metaSvc });
+  const client = await svc.createClient({ name: "IG Grid Client" });
+  const report = await svc.createReport(client.id, { title: "IG Grid Report", status: "Published" });
+  const cid = new mongoose.Types.ObjectId(client.id);
+  const rid = new mongoose.Types.ObjectId(report.id);
+
+  const rowGridMatched = await env.models.WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/DfEgFZ4B7LN/",
+    normalizedUrl: "https://instagram.com/reel/DfEgFZ4B7LN/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Keep Deliverable",
+    caption: "Keep Original Caption",
+    date: "2026-10-29",
+    views: 76,
+    likes: 2,
+    comments: 0,
+    shares: null,
+    status: "Published",
+  });
+
+  const rowGated = await env.models.WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/reel/OlderReel99/",
+    normalizedUrl: "https://instagram.com/reel/OlderReel99/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "Gated Reel",
+    caption: "Gated Caption",
+    date: "2026-10-28",
+    views: 45868,
+    likes: 3398,
+    comments: 21,
+    shares: null,
+    status: "Published",
+  });
+
+  const rowStatic = await env.models.WorkEntry.create({
+    clientId: cid,
+    reportId: rid,
+    postUrl: "https://www.instagram.com/p/StaticCar1/",
+    normalizedUrl: "https://instagram.com/p/StaticCar1/",
+    platform: "Instagram",
+    category: "Static Post",
+    deliverable: "Static Carousel",
+    date: "2026-10-28",
+    views: null,
+    likes: 55,
+    comments: 4,
+    shares: null,
+    status: "Published",
+  });
+
+  const refMatched = await svc.refreshWorkEntryMetrics(client.id, report.id, String(rowGridMatched._id));
+  assert.equal(refMatched.entry.views, 392, "Must update Views to Reels Grid count (392), not embed (76)");
+  assert.equal(refMatched.entry.dataSource, "Instagram Reels Grid Live Data");
+  assert.equal(refMatched.entry.likes, 2);
+  assert.equal(refMatched.entry.comments, 0);
+  assert.equal(refMatched.entry.caption, "Keep Original Caption");
+
+  // Login-gated Reel retains existing 45868 and marks views unavailable for verification
+  const refGated = await svc.refreshWorkEntryMetrics(client.id, report.id, String(rowGated._id));
+  assert.equal(refGated.entry.views, 45868, "Must retain existing valid Views when grid is login-gated");
+  assert.equal(refGated.entry.metricDetails.views.status, "unavailable");
+  assert.match(refGated.entry.metricDetails.views.reason, /login/i);
+  assert.equal(refGated.entry.likes, 3398);
+  assert.equal(refGated.entry.comments, 21);
+
+  // Static post stays views: null / not_applicable
+  const refStatic = await svc.refreshWorkEntryMetrics(client.id, report.id, String(rowStatic._id));
+  assert.equal(refStatic.entry.views, null);
+  assert.equal(refStatic.entry.metricDetails.views.status, "not_applicable");
 });

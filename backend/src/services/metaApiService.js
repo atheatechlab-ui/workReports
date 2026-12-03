@@ -3,6 +3,11 @@ import axios from "axios";
 import { env } from "../config/env.js";
 import { extractInstagramShortcode } from "../utils/urlNormalizer.js";
 import { computeMetaUsageCooldownMs, sleep } from "../utils/rateLimiter.js";
+import {
+  InstagramGridService,
+  cleanInstagramUsername,
+  extractInstagramUsernameFromHtml,
+} from "./instagramGridService.js";
 
 const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 32, 613]);
 const PERMANENT_META_CODES = new Set([10, 100, 190, 200, 299, 803]);
@@ -545,6 +550,12 @@ export class MetaApiService {
     this.pendingIgMediaFetches = new Map();
     this.fbFeedIndexCache = new Map();
     this.pendingFbFeedFetches = new Map();
+    this.instagramGridService =
+      options.instagramGridService ||
+      new InstagramGridService({
+        httpClient: this.publicHttp,
+        disableBrowser: Boolean(options.publicHttpClient),
+      });
   }
 
   clearCaches() {
@@ -1754,12 +1765,19 @@ export class MetaApiService {
     let likesHidden = false;
     let comments = null;
     let views = null;
+    let embedViews = null;
     let caption = "";
     let thumbnail = "";
     let pageName = fallbackPageName || "@instagram";
+    let resolvedUsername =
+      cleanInstagramUsername(fallbackPageName) ||
+      cleanInstagramUsername(
+        postUrl.match(/instagram\.com\/([a-zA-Z0-9._]+)\/(?:reel|reels|p)\//i)?.[1] ||
+          ""
+      );
 
     let embedUnavailable = false;
-    // Step 1: Public Instagram Embed (/embed/captioned/)
+    // Step 1: Public Instagram Embed (/embed/captioned/) for Likes, Comments, username, and comparison-only embed video_view_count
     try {
       const embedUrl = `https://www.instagram.com/${isReel ? "reel" : "p"}/${shortcode}/embed/captioned/`;
       const res = await this.publicHttp.get(embedUrl, {
@@ -1786,10 +1804,18 @@ export class MetaApiService {
         });
         isReel = extracted.isReel;
         if (extracted.likesHidden) likesHidden = true;
-        if (extracted.views !== null) views = extracted.views;
+        if (extracted.views !== null) embedViews = extracted.views;
         if (extracted.likes !== null) likes = extracted.likes;
         if (extracted.comments !== null) comments = extracted.comments;
-        if (extracted.pageName) pageName = extracted.pageName;
+        if (extracted.pageName) {
+          pageName = extracted.pageName;
+          if (!resolvedUsername) {
+            resolvedUsername = cleanInstagramUsername(extracted.pageName);
+          }
+        }
+        if (!resolvedUsername) {
+          resolvedUsername = extractInstagramUsernameFromHtml(html);
+        }
         if (extracted.thumbnail) thumbnail = extracted.thumbnail;
         if (extracted.caption) caption = extracted.caption;
         if (!thumbnail) {
@@ -1804,12 +1830,14 @@ export class MetaApiService {
     }
 
     // Step 2: Canonical post OpenGraph + SSR extraction whenever any applicable metric,
-    // thumbnail, or caption is missing. Must still run even if /embed/captioned/ omitted fields.
+    // creator username (for Reels Grid lookup), thumbnail, or caption is missing.
     const shouldFetchCanonical = skipOptionalMetadata
-      ? embedUnavailable || (isReel && views === null && likes === null && comments === null)
+      ? embedUnavailable ||
+        (isReel && !resolvedUsername) ||
+        (isReel && likes === null && comments === null)
       : (!likesHidden && likes === null) ||
         comments === null ||
-        (isReel && views === null) ||
+        (isReel && !resolvedUsername) ||
         !thumbnail ||
         !caption;
     if (shouldFetchCanonical) {
@@ -1834,8 +1862,8 @@ export class MetaApiService {
         const isGenericPageName =
           !pageName || pageName === "@instagram" || pageName === "Instagram Page";
         if (extractedOgJson.isReel) isReel = true;
-        if (views === null && extractedOgJson.views !== null) {
-          views = extractedOgJson.views;
+        if (embedViews === null && extractedOgJson.views !== null) {
+          embedViews = extractedOgJson.views;
         }
         if (likes === null && extractedOgJson.likes !== null) {
           likes = extractedOgJson.likes;
@@ -1845,6 +1873,12 @@ export class MetaApiService {
         }
         if (isGenericPageName && extractedOgJson.pageName) {
           pageName = extractedOgJson.pageName;
+        }
+        if (!resolvedUsername && extractedOgJson.pageName) {
+          resolvedUsername = cleanInstagramUsername(extractedOgJson.pageName);
+        }
+        if (!resolvedUsername) {
+          resolvedUsername = extractInstagramUsernameFromHtml(ogHtml);
         }
         if (!thumbnail && extractedOgJson.thumbnail) {
           thumbnail = extractedOgJson.thumbnail;
@@ -1874,13 +1908,17 @@ export class MetaApiService {
           if (comments === null && commM) {
             comments = parseExactInteger(commM[1]);
           }
-          if (
-            (!pageName ||
+          if (userM) {
+            if (!resolvedUsername) {
+              resolvedUsername = cleanInstagramUsername(userM[1]);
+            }
+            if (
+              !pageName ||
               pageName === "@instagram" ||
-              pageName === "Instagram Page") &&
-            userM
-          ) {
-            pageName = `@${userM[1]}`;
+              pageName === "Instagram Page"
+            ) {
+              pageName = `@${userM[1]}`;
+            }
           }
           if (!caption && capM) caption = capM[1].trim();
         }
@@ -1911,6 +1949,25 @@ export class MetaApiService {
       }
     }
 
+    // Step 3: For Instagram Reels ONLY, fetch displayed Views from creator's /{username}/reels/ Grid.
+    // Never assign embed video_view_count as Reel Views, and never apply Reel Grid Views to Static Posts.
+    let gridResult = null;
+    if (isReel) {
+      if (!resolvedUsername) {
+        resolvedUsername = cleanInstagramUsername(pageName);
+      }
+      gridResult = await this.instagramGridService.getReelGridViews({
+        username: resolvedUsername,
+        shortcode,
+        postUrl,
+      });
+      if (gridResult?.matched && typeof gridResult.views === "number") {
+        views = gridResult.views;
+      } else {
+        views = null;
+      }
+    }
+
     const hasMetrics =
       likes !== null || comments !== null || (isReel && views !== null);
     if (!hasMetrics) {
@@ -1930,6 +1987,15 @@ export class MetaApiService {
 
     const category = isReel ? "Reel" : "Static Post";
     const now = new Date();
+    const viewsReason = isReel
+      ? views !== null
+        ? gridResult?.precision === "abbreviated"
+          ? gridResult.reason
+          : ""
+        : gridResult?.reason ||
+          "Instagram Reels Grid count unavailable or requires authentication."
+      : "Views are not provided by the platform for static Instagram posts.";
+
     return {
       deliverable:
         caption.split("\n")[0].slice(0, 120) ||
@@ -1940,6 +2006,11 @@ export class MetaApiService {
       pagePostId: shortcode,
       page: pageName,
       views: isReel ? views : null,
+      embedViewsComparison: isReel ? embedViews : null,
+      gridPrecision: isReel ? gridResult?.precision || null : null,
+      gridRawText: isReel ? gridResult?.rawText || null : null,
+      gridSourceUrl: isReel ? gridResult?.sourceUrl || "" : "",
+      gridErrorCode: isReel ? gridResult?.errorCode || null : null,
       likes,
       shares: null,
       comments,
@@ -1954,11 +2025,13 @@ export class MetaApiService {
               ? "verified"
               : "unavailable"
             : "not_applicable",
-          reason: isReel
-            ? views !== null
-              ? ""
-              : "Video view count unavailable."
-            : "Views are not provided by the platform for static Instagram posts.",
+          reason: viewsReason,
+          ...(isReel && gridResult?.precision
+            ? {
+                precision: gridResult.precision,
+                rawText: gridResult.rawText,
+              }
+            : {}),
         },
         likes: {
           status: likes !== null ? "verified" : "unavailable",
@@ -1973,7 +2046,10 @@ export class MetaApiService {
           reason: comments !== null ? "" : "Comment count unavailable.",
         },
       },
-      dataSource: "Instagram Public Live Data",
+      dataSource:
+        isReel && gridResult?.matched
+          ? "Instagram Reels Grid Live Data"
+          : "Instagram Public Live Data",
       fetchedAt: now,
       lastUpdatedAt: now,
     };

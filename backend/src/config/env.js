@@ -31,6 +31,29 @@ export const env = {
   nodeEnv: process.env.NODE_ENV || "development",
   port: parsePositiveInt(process.env.PORT, 5002),
   clientUrl: process.env.CLIENT_URL || "http://localhost:3002",
+  corsAllowedOrigins: String(process.env.CORS_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+
+  firebase: {
+    projectId: cleanSecret(process.env.FIREBASE_PROJECT_ID),
+    clientEmail: cleanSecret(process.env.FIREBASE_CLIENT_EMAIL),
+    privateKey: cleanSecret(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, "\n"),
+    serviceAccountJson: cleanSecret(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+    superAdminEmails: String(
+      process.env.SUPER_ADMIN_EMAILS || process.env.FIREBASE_SUPER_ADMIN_EMAILS || ""
+    )
+      .split(",")
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean),
+    superAdminUids: String(
+      process.env.SUPER_ADMIN_UIDS || process.env.FIREBASE_SUPER_ADMIN_UIDS || ""
+    )
+      .split(",")
+      .map((uid) => uid.trim())
+      .filter(Boolean),
+  },
 
   mongodbUri:
     cleanSecret(process.env.MONGODB_URI || process.env.MONGO_URI) ||

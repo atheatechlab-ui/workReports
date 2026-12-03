@@ -1,17 +1,25 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, useLocation, useParams } from "react-router-dom";
+import {
+  Link,
+  NavLink,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router-dom";
 import {
   Building2,
   ChevronRight,
   FileBarChart2,
   LayoutDashboard,
+  LogOut,
   Menu,
   Plus,
   Search,
-  Sparkles,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { clientsApi, IS_MOCK_MODE } from "../api/api";
+import { useAuth } from "../hooks/useAuth";
 import { getInitials } from "../utils/formatters";
 
 const ACCENT_BG = {
@@ -102,10 +110,14 @@ export function AppLayout({
   const [clients, setClients] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [clientQuery, setClientQuery] = useState("");
+  const [loggingOut, setLoggingOut] = useState(false);
   const { clientId } = useParams();
   const location = useLocation();
+  const navigate = useNavigate();
+  const { user, logout } = useAuth();
 
   useEffect(() => {
+    if (!user) return undefined;
     let active = true;
     clientsApi
       .list()
@@ -122,7 +134,18 @@ export function AppLayout({
     return () => {
       active = false;
     };
-  }, [location.pathname]);
+  }, [location.pathname, user]);
+
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } finally {
+      setLoggingOut(false);
+    }
+  }
 
   // Close the mobile drawer with Escape.
   useEffect(() => {
@@ -299,27 +322,61 @@ export function AppLayout({
           </div>
         </div>
 
-        {/* Footer Info */}
-        <div className="border-t border-slate-800/80 p-3">
-          <div className="group flex items-center gap-2.5 rounded-xl bg-slate-800/60 px-3 py-2.5 transition-colors duration-300 hover:bg-slate-800">
-            <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-300 transition-transform duration-500 group-hover:rotate-12">
-              <Sparkles className="h-4 w-4" />
-              <span className="absolute -top-0.5 -right-0.5 flex h-2.5 w-2.5">
-                <span className="wr-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-900" />
-              </span>
+        {/* Footer Authenticated Profile / Account Menu & Logout */}
+        <div className="border-t border-slate-800/80 p-3 space-y-2">
+          {user ? (
+            <div className="rounded-xl bg-slate-800/70 p-2.5">
+              <div className="flex items-center gap-2.5">
+                {user.photoUrl ? (
+                  <img
+                    src={user.photoUrl}
+                    alt={user.name || user.email || "User avatar"}
+                    className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-slate-700"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-500/25 text-xs font-bold text-indigo-200 ring-1 ring-indigo-500/40">
+                    {getInitials(user.name || user.email || "User")}
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-xs font-semibold text-white">
+                      {user.name || user.email?.split("@")[0] || "Account"}
+                    </p>
+                    {user.role === "super_admin" ? (
+                      <span
+                        title="Verified Super Admin"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-indigo-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-200 ring-1 ring-indigo-400/30"
+                      >
+                        <ShieldCheck className="h-2.5 w-2.5" />
+                        Admin
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="truncate text-[11px] text-slate-400">
+                    {user.email}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between border-t border-slate-700/70 pt-2">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-400">
+                  <span className="inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+                  {IS_MOCK_MODE ? "Mock API" : "Live API"}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  disabled={loggingOut}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-300 transition-colors hover:bg-slate-700/80 hover:text-white disabled:opacity-50"
+                >
+                  <LogOut className="h-3 w-3" />
+                  {loggingOut ? "Signing out..." : "Logout"}
+                </button>
+              </div>
             </div>
-            <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-slate-200">
-                {IS_MOCK_MODE ? "Frontend Mock Mode" : "Live Backend Mode"}
-              </p>
-              <p className="truncate text-[11px] text-slate-400">
-                {IS_MOCK_MODE
-                  ? "Changes persist in browser"
-                  : "Connected to MongoDB API"}
-              </p>
-            </div>
-          </div>
+          ) : null}
         </div>
       </div>
     </div>

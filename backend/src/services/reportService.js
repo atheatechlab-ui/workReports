@@ -406,8 +406,18 @@ export function createReportService(models = {}) {
 
     const rawViewsDetail = fetched.metricDetails?.views || {};
     let nextViewsDetail;
-    if (typeof nextViews === "number") {
-      nextViewsDetail = { status: "verified", reason: "" };
+    if (isReel && fetched.views === null && typeof nextViews === "number") {
+      nextViewsDetail = {
+        status: "unavailable",
+        reason:
+          rawViewsDetail.reason ||
+          "Retained existing Views; Instagram Reels Grid unavailable for verification.",
+      };
+    } else if (typeof nextViews === "number") {
+      nextViewsDetail = {
+        status: "verified",
+        reason: rawViewsDetail.reason || "",
+      };
     } else if (!isReel) {
       nextViewsDetail = {
         status: "not_applicable",

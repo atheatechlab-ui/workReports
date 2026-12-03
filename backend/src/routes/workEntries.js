@@ -1,10 +1,11 @@
 import { Router } from "express";
-import {
-  createWorkEntriesController,
-  requireSuperAdmin,
-} from "../controllers/workEntriesController.js";
+import { createWorkEntriesController } from "../controllers/workEntriesController.js";
+import { requireSuperAdmin as defaultRequireSuperAdmin } from "../middleware/authMiddleware.js";
 
-export function createWorkEntriesRouter(reportService) {
+export function createWorkEntriesRouter(
+  reportService,
+  { requireSuperAdmin = defaultRequireSuperAdmin } = {}
+) {
   const router = Router({ mergeParams: true });
   const controller = createWorkEntriesController(reportService);
 

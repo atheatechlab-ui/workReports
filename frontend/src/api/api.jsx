@@ -1,9 +1,19 @@
 import axios from "axios";
+import { auth } from "../config/firebase";
 import { calculateReportStats } from "../utils/formatters";
 import { INITIAL_CLIENTS, INITIAL_REPORTS } from "../data/mockData";
 
 const STORAGE_KEY = "work_reports_crm_store_v2";
 const MOCK_JOBS_KEY = "work_reports_mock_jobs_v1";
+
+let unauthorizedHandler = null;
+
+export function registerUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+  return () => {
+    if (unauthorizedHandler === handler) unauthorizedHandler = null;
+  };
+}
 
 /**
  * Centralized Axios client configured from VITE_API_URL.
@@ -17,10 +27,58 @@ export const apiClient = axios.create({
   timeout: 20000,
 });
 
+apiClient.interceptors.request.use(async (config) => {
+  const isPublicClientReport = String(config?.url || "").startsWith(
+    "/client-reports/"
+  );
+  if (!isPublicClientReport && auth?.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) {
+        config.headers = config.headers || {};
+        config.headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Allow request to proceed; backend will enforce 401 if token unavailable
+    }
+  }
+  return config;
+});
+
 apiClient.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
     const status = error?.response?.status || null;
+    const config = error?.config;
+    const isPublicClientReport = String(config?.url || "").startsWith(
+      "/client-reports/"
+    );
+
+    // Automatically refresh an expired Firebase ID token once and retry
+    if (
+      status === 401 &&
+      config &&
+      !config._retriedAuth &&
+      !isPublicClientReport &&
+      auth?.currentUser
+    ) {
+      try {
+        const freshToken = await auth.currentUser.getIdToken(true);
+        if (freshToken) {
+          config._retriedAuth = true;
+          config.headers = config.headers || {};
+          config.headers.Authorization = `Bearer ${freshToken}`;
+          return await apiClient(config);
+        }
+      } catch {
+        // Token refresh failed; fall through to unauthorized handler
+      }
+    }
+
+    if (status === 401 && !isPublicClientReport && unauthorizedHandler) {
+      unauthorizedHandler(error);
+    }
+
     let message =
       error?.response?.data?.error ||
       error?.response?.data?.message ||
@@ -32,9 +90,21 @@ apiClient.interceptors.response.use(
     }
     const wrapped = new Error(message);
     wrapped.status = status;
+    wrapped.code = error?.response?.data?.code || null;
     return Promise.reject(wrapped);
   }
 );
+
+export const authApi = {
+  async getMe() {
+    const { data } = await apiClient.get("/auth/me");
+    return data.user;
+  },
+  async syncProfile(name) {
+    const { data } = await apiClient.post("/auth/sync-profile", { name });
+    return data.user;
+  },
+};
 
 export const IS_MOCK_MODE = import.meta.env.VITE_USE_MOCK === "true";
 
@@ -611,13 +681,7 @@ export const reportsApi = {
     if (!IS_MOCK_MODE) {
       const { data } = await apiClient.patch(
         `/clients/${clientId}/reports/${reportId}/entries/${entryId}/metrics`,
-        metricsPayload,
-        {
-          headers: {
-            "x-admin-role": "super_admin",
-            "x-admin-actor": "Super Admin",
-          },
-        }
+        metricsPayload
       );
       return normalizeEntry(data.entry);
     }
@@ -683,13 +747,7 @@ export const reportsApi = {
     if (!IS_MOCK_MODE) {
       const { data } = await apiClient.patch(
         `/clients/${clientId}/reports/${reportId}/totals`,
-        totalsPayload,
-        {
-          headers: {
-            "x-admin-role": "super_admin",
-            "x-admin-actor": "Super Admin",
-          },
-        }
+        totalsPayload
       );
       return normalizeReport(data.report);
     }
@@ -754,13 +812,7 @@ export const reportsApi = {
     if (!IS_MOCK_MODE) {
       const { data } = await apiClient.post(
         `/clients/${clientId}/reports/${reportId}/entries/${entryId}/refresh`,
-        {},
-        {
-          headers: {
-            "x-admin-role": "super_admin",
-            "x-admin-actor": "Super Admin",
-          },
-        }
+        {}
       );
       return {
         ...data,
@@ -793,13 +845,7 @@ export const reportsApi = {
     if (!IS_MOCK_MODE) {
       const { data } = await apiClient.post(
         `/clients/${clientId}/reports/${reportId}/entries/refresh`,
-        payload,
-        {
-          headers: {
-            "x-admin-role": "super_admin",
-            "x-admin-actor": "Super Admin",
-          },
-        }
+        payload
       );
       return {
         ...data,
