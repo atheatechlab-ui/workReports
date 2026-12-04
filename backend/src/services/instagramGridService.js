@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import axios from "axios";
-import { chromium } from "playwright-core";
 import { extractInstagramShortcode } from "../utils/urlNormalizer.js";
 
 const DEFAULT_SYSTEM_BROWSERS = [
@@ -323,16 +322,18 @@ export class InstagramGridService {
   async getBrowser() {
     if (this.disableBrowser || !this.executablePath) return null;
     if (!this.browserPromise) {
-      this.browserPromise = chromium
-        .launch({
-          executablePath: this.executablePath,
-          headless: true,
-          args: [
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-          ],
-        })
+      this.browserPromise = import("playwright-core")
+        .then(({ chromium }) =>
+          chromium.launch({
+            executablePath: this.executablePath,
+            headless: true,
+            args: [
+              "--no-sandbox",
+              "--disable-dev-shm-usage",
+              "--disable-blink-features=AutomationControlled",
+            ],
+          })
+        )
         .catch((err) => {
           this.browserPromise = null;
           throw err;
@@ -351,16 +352,33 @@ export class InstagramGridService {
 
   async fetchGridWithBrowser(
     username,
-    { targetShortcode = null, maxScrolls = 8, initialEntries = null } = {}
+    {
+      targetShortcode = null,
+      targetShortcodes = null,
+      maxScrolls = 8,
+      initialEntries = null,
+    } = {}
   ) {
     const gridUrl = `https://www.instagram.com/${username}/reels/`;
     if (this.customBrowserRunner) {
       return this.customBrowserRunner(username, {
         targetShortcode,
+        targetShortcodes,
         maxScrolls,
         initialEntries,
       });
     }
+
+    const targetsList = [];
+    if (targetShortcode) targetsList.push(targetShortcode);
+    if (targetShortcodes) {
+      for (const sc of targetShortcodes) {
+        if (sc) targetsList.push(sc);
+      }
+    }
+    const allTargetsMatched = (entriesMap) =>
+      targetsList.length > 0 &&
+      targetsList.every((sc) => Boolean(matchInstagramGridReelByShortcode(entriesMap, sc)));
 
     const browser = await this.getBrowser();
     if (!browser) {
@@ -527,7 +545,7 @@ export class InstagramGridService {
       let stagnantRounds = 0;
 
       for (let round = 0; round < maxScrolls; round += 1) {
-        if (targetShortcode && matchInstagramGridReelByShortcode(entries, targetShortcode)) {
+        if (allTargetsMatched(entries)) {
           break;
         }
         if (flags.seeMoreLoginWall) {
@@ -550,7 +568,11 @@ export class InstagramGridService {
           })
           .catch(() => {});
 
-        await page.waitForTimeout(1800);
+        // Poll briefly for GraphQL/DOM growth instead of always sleeping a fixed 1.8s
+        for (let tick = 0; tick < 6; tick += 1) {
+          await page.waitForTimeout(300);
+          if (entries.size > prevSize || allTargetsMatched(entries)) break;
+        }
         flags = await collectDomFallback();
 
         if (entries.size > prevSize) {
@@ -570,7 +592,7 @@ export class InstagramGridService {
       }
 
       if (flags.seeMoreLoginWall) loginGated = true;
-      if (loginGated && (!targetShortcode || !matchInstagramGridReelByShortcode(entries, targetShortcode))) {
+      if (loginGated && (targetsList.length === 0 || !allTargetsMatched(entries))) {
         status = "login_gated";
         reason = `Instagram login gate ("See more posts") reached after ${entries.size} Reels; target Reel requires login.`;
       }

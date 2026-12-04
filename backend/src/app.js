@@ -18,6 +18,65 @@ import {
 } from "./middleware/authMiddleware.js";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
 
+export const PRODUCTION_FRONTEND_ORIGIN = "https://work-reports-three.vercel.app";
+
+const LOCAL_DEV_ORIGINS = [
+  "http://localhost:3002",
+  "http://127.0.0.1:3002",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+];
+
+const CORS_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const CORS_ALLOWED_HEADERS = ["Content-Type", "Authorization"];
+
+export function normalizeOrigin(rawOrigin = "") {
+  const trimmed = String(rawOrigin || "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+export function buildAllowedCorsOrigins(options = {}) {
+  const nodeEnv = options.nodeEnv ?? env.nodeEnv;
+  const clientUrl =
+    options.clientUrl !== undefined ? options.clientUrl : env.clientUrl;
+  const rawExtraOrigins =
+    options.corsAllowedOrigins !== undefined
+      ? options.corsAllowedOrigins
+      : env.corsAllowedOrigins;
+
+  const extraOrigins = Array.isArray(rawExtraOrigins)
+    ? rawExtraOrigins
+    : String(rawExtraOrigins || "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+
+  const candidates = [
+    PRODUCTION_FRONTEND_ORIGIN,
+    clientUrl,
+    ...extraOrigins,
+    ...(nodeEnv !== "production" ? LOCAL_DEV_ORIGINS : []),
+  ];
+
+  const allowed = new Set();
+  for (const candidate of candidates) {
+    const normalized = normalizeOrigin(candidate);
+    if (normalized) {
+      allowed.add(normalized);
+    }
+  }
+  return Array.from(allowed);
+}
+
 export function createApp(deps = {}) {
   const app = express();
   const reportService = deps.reportService || defaultReportService;
@@ -33,31 +92,59 @@ export function createApp(deps = {}) {
         })
       : defaultAuthMiddleware);
 
-  const allowedOrigins = Array.from(
-    new Set(
-      [
-        env.clientUrl,
-        ...env.corsAllowedOrigins,
-        "http://localhost:3002",
-        "http://127.0.0.1:3002",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-      ].filter(Boolean)
-    )
-  );
+  const allowedOrigins = buildAllowedCorsOrigins({
+    nodeEnv: deps.nodeEnv,
+    clientUrl: deps.clientUrl,
+    corsAllowedOrigins: deps.corsAllowedOrigins,
+  });
+  const allowedOriginSet = new Set(allowedOrigins);
 
-  app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin)) {
-          return callback(null, true);
-        }
-        return callback(null, false);
-      },
-      credentials: true,
-      allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-    })
-  );
+  const isApprovedOrigin = (origin = "") => {
+    const normalized = normalizeOrigin(origin);
+    return Boolean(normalized && allowedOriginSet.has(normalized));
+  };
+
+  const applyCorsHeaders = (req, res) => {
+    const existingVary = res.getHeader("Vary");
+    if (!existingVary) {
+      res.setHeader("Vary", "Origin");
+    } else if (!String(existingVary).toLowerCase().includes("origin")) {
+      res.setHeader("Vary", `${existingVary}, Origin`);
+    }
+
+    const requestOrigin = req.headers?.origin;
+    if (requestOrigin && isApprovedOrigin(requestOrigin)) {
+      res.setHeader("Access-Control-Allow-Origin", normalizeOrigin(requestOrigin));
+      res.setHeader("Access-Control-Allow-Methods", CORS_ALLOWED_METHODS.join(","));
+      res.setHeader("Access-Control-Allow-Headers", CORS_ALLOWED_HEADERS.join(","));
+    }
+  };
+
+  const corsMiddleware = cors({
+    origin: (origin, callback) => {
+      if (!origin || isApprovedOrigin(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    methods: CORS_ALLOWED_METHODS,
+    allowedHeaders: CORS_ALLOWED_HEADERS,
+    credentials: false,
+    optionsSuccessStatus: 204,
+  });
+
+  app.use((req, res, next) => {
+    req.applyCorsHeaders = applyCorsHeaders;
+    return next();
+  });
+  app.use(corsMiddleware);
+  app.options("/{*splat}", corsMiddleware);
+  app.use((req, res, next) => {
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+    return next();
+  });
 
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true, limit: "10mb" }));

@@ -4347,3 +4347,225 @@ test("Instagram Reels Grid extractor matches exact shortcodes, rejects embed vid
   assert.equal(refStatic.entry.views, null);
   assert.equal(refStatic.entry.metricDetails.views.status, "not_applicable");
 });
+
+test("Production CORS handles preflight OPTIONS, /api/auth/me, error responses, and origin allowlist strictly", async () => {
+  const env = createTestEnvironment();
+  const prodOrigin = "https://work-reports-three.vercel.app";
+  const unapprovedOrigin = "https://unapproved.example.com";
+  const lookalikeOrigin = "https://work-reports-three.vercel.app.evil.com";
+
+  const validTokenUser = {
+    uid: "uid-cors-user",
+    email: "corsuser@example.com",
+    email_verified: true,
+    name: "CORS Verified User",
+    firebase: { sign_in_provider: "google.com" },
+  };
+
+  const prodApp = createApp({
+    nodeEnv: "production",
+    clientUrl: "https://work-reports-three.vercel.app/",
+    corsAllowedOrigins: ["https://custom-admin.example.com/"],
+    reportService: {
+      ...env.reportService,
+      async listClients() {
+        throw new Error("Simulated internal server failure");
+      },
+    },
+    importService: env.importService,
+    UserModel: env.models.User,
+    verifyIdToken: async (token) => {
+      if (token === "tok-cors-valid") return validTokenUser;
+      const err = new Error("Invalid ID token.");
+      err.code = "auth/argument-error";
+      throw err;
+    },
+  });
+
+  const server = http.createServer(prodApp);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    // 1. OPTIONS /api/auth/me from production frontend origin succeeds preflight cleanly before auth
+    const preflightRes = await fetch(`${baseUrl}/auth/me`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: prodOrigin,
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Content-Type, Authorization",
+      },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers.get("access-control-allow-origin"), prodOrigin);
+    assert.notEqual(preflightRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(preflightRes.headers.get("access-control-allow-credentials"), null);
+
+    const allowMethods = (preflightRes.headers.get("access-control-allow-methods") || "")
+      .split(",")
+      .map((m) => m.trim().toUpperCase());
+    for (const m of ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      assert.ok(allowMethods.includes(m), `Expected ${m} in Access-Control-Allow-Methods`);
+    }
+
+    const allowHeaders = (preflightRes.headers.get("access-control-allow-headers") || "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase());
+    assert.ok(allowHeaders.includes("content-type"));
+    assert.ok(allowHeaders.includes("authorization"));
+
+    // 2. GET /api/auth/me with valid authentication token succeeds and preserves CORS headers
+    const authOkRes = await fetch(`${baseUrl}/auth/me`, {
+      method: "GET",
+      headers: {
+        Origin: prodOrigin,
+        Authorization: "Bearer tok-cors-valid",
+      },
+    });
+    assert.equal(authOkRes.status, 200);
+    assert.equal(authOkRes.headers.get("access-control-allow-origin"), prodOrigin);
+    const authOkJson = await authOkRes.json();
+    assert.equal(authOkJson.success, true);
+    assert.equal(authOkJson.user.uid, validTokenUser.uid);
+
+    // 3. Unauthorized requests (missing and invalid token) still include CORS headers for approved origin
+    const missingAuthRes = await fetch(`${baseUrl}/auth/me`, {
+      method: "GET",
+      headers: { Origin: prodOrigin },
+    });
+    assert.equal(missingAuthRes.status, 401);
+    assert.equal(missingAuthRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    const invalidAuthRes = await fetch(`${baseUrl}/auth/me`, {
+      method: "GET",
+      headers: {
+        Origin: prodOrigin,
+        Authorization: "Bearer invalid-token",
+      },
+    });
+    assert.equal(invalidAuthRes.status, 401);
+    assert.equal(invalidAuthRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    // 4. Requests from unapproved origins NEVER receive Access-Control-Allow-Origin
+    for (const badOrigin of [unapprovedOrigin, lookalikeOrigin, "http://localhost:3002"]) {
+      const badPreflight = await fetch(`${baseUrl}/auth/me`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: badOrigin,
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "Authorization",
+        },
+      });
+      assert.equal(badPreflight.status, 204);
+      assert.equal(
+        badPreflight.headers.get("access-control-allow-origin"),
+        null,
+        `Unapproved origin ${badOrigin} must not receive ACAO on preflight`
+      );
+
+      const badAuthRes = await fetch(`${baseUrl}/auth/me`, {
+        method: "GET",
+        headers: {
+          Origin: badOrigin,
+          Authorization: "Bearer tok-cors-valid",
+        },
+      });
+      assert.equal(badAuthRes.status, 200);
+      assert.equal(
+        badAuthRes.headers.get("access-control-allow-origin"),
+        null,
+        `Unapproved origin ${badOrigin} must not receive ACAO on GET`
+      );
+
+      const badNotFoundRes = await fetch(`${baseUrl}/does-not-exist`, {
+        method: "GET",
+        headers: { Origin: badOrigin },
+      });
+      assert.equal(badNotFoundRes.status, 404);
+      assert.equal(badNotFoundRes.headers.get("access-control-allow-origin"), null);
+    }
+
+    // 5. CORS headers are present on error responses (403, 400 malformed JSON, 404) for approved origin
+    const previewForbiddenRes = await fetch(`${baseUrl}/clients`, {
+      method: "GET",
+      headers: {
+        Origin: prodOrigin,
+        Authorization: "Bearer tok-cors-valid",
+        "x-preview-token": "some-preview-token",
+      },
+    });
+    assert.equal(previewForbiddenRes.status, 403);
+    assert.equal(previewForbiddenRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    const badJsonRes = await fetch(`${baseUrl}/auth/sync-profile`, {
+      method: "POST",
+      headers: {
+        Origin: prodOrigin,
+        Authorization: "Bearer tok-cors-valid",
+        "Content-Type": "application/json",
+      },
+      body: "{bad-json",
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.equal(badJsonRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    const notFoundRes = await fetch(`${baseUrl}/non-existent-endpoint`, {
+      method: "GET",
+      headers: { Origin: prodOrigin },
+    });
+    assert.equal(notFoundRes.status, 404);
+    assert.equal(notFoundRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    const serverErrRes = await fetch(`${baseUrl}/clients`, {
+      method: "GET",
+      headers: {
+        Origin: prodOrigin,
+        Authorization: "Bearer tok-cors-valid",
+      },
+    });
+    assert.equal(serverErrRes.status, 500);
+    assert.equal(serverErrRes.headers.get("access-control-allow-origin"), prodOrigin);
+
+    const badOriginServerErrRes = await fetch(`${baseUrl}/clients`, {
+      method: "GET",
+      headers: {
+        Origin: unapprovedOrigin,
+        Authorization: "Bearer tok-cors-valid",
+      },
+    });
+    assert.equal(badOriginServerErrRes.status, 500);
+    assert.equal(badOriginServerErrRes.headers.get("access-control-allow-origin"), null);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // 6. Localhost development origins continue working in development/env-configured mode
+  const devApp = createApp({
+    nodeEnv: "development",
+    clientUrl: "http://localhost:3002",
+    reportService: env.reportService,
+    importService: env.importService,
+    UserModel: env.models.User,
+    verifyIdToken: async () => validTokenUser,
+  });
+  const devServer = http.createServer(devApp);
+  await new Promise((resolve) => devServer.listen(0, "127.0.0.1", resolve));
+  const devBaseUrl = `http://127.0.0.1:${devServer.address().port}/api`;
+  try {
+    const devPreflight = await fetch(`${devBaseUrl}/auth/me`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "http://localhost:3002",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization",
+      },
+    });
+    assert.equal(devPreflight.status, 204);
+    assert.equal(
+      devPreflight.headers.get("access-control-allow-origin"),
+      "http://localhost:3002"
+    );
+  } finally {
+    await new Promise((resolve) => devServer.close(resolve));
+  }
+});

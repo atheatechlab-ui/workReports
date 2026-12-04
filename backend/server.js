@@ -8,7 +8,9 @@ import {
 import { createApp } from "./src/app.js";
 
 export const app = createApp();
-export default app;
+export default function handler(req, res) {
+  return app(req, res);
+}
 
 let serverInstance = null;
 let isShuttingDown = false;

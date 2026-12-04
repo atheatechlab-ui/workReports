@@ -30,10 +30,12 @@ function parseNonNegativeInt(value, fallback) {
 export const env = {
   nodeEnv: process.env.NODE_ENV || "development",
   port: parsePositiveInt(process.env.PORT, 5002),
-  clientUrl: process.env.CLIENT_URL || "http://localhost:3002",
+  clientUrl:
+    cleanSecret(process.env.CLIENT_URL) ||
+    (process.env.NODE_ENV === "production" ? "" : "http://localhost:3002"),
   corsAllowedOrigins: String(process.env.CORS_ALLOWED_ORIGINS || "")
     .split(",")
-    .map((origin) => origin.trim())
+    .map((origin) => cleanSecret(origin))
     .filter(Boolean),
 
   firebase: {

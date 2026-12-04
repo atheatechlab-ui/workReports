@@ -20,7 +20,7 @@ export function registerUnauthorizedHandler(handler) {
  * Falls back to "/api" so Vite's dev proxy routes requests to http://127.0.0.1:5002.
  */
 export const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || "/api",
+  baseURL: (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, ""),
   headers: {
     "Content-Type": "application/json",
   },

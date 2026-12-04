@@ -1,4 +1,5 @@
 export function notFoundHandler(req, res) {
+  req.applyCorsHeaders?.(req, res);
   res.status(404).json({
     success: false,
     error: `Route not found: ${req.method} ${req.originalUrl}`,
@@ -6,7 +7,8 @@ export function notFoundHandler(req, res) {
 }
 
 export function errorHandler(err, req, res, _next) {
-  let statusCode = err?.statusCode || 500;
+  req.applyCorsHeaders?.(req, res);
+  let statusCode = err?.statusCode || err?.status || 500;
   let message = err?.message || "Internal server error";
 
   if (err?.name === "MulterError") {
