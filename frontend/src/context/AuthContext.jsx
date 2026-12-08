@@ -79,6 +79,8 @@ export function AuthProvider({ children }) {
         return;
       }
 
+      setUser((prev) => (prev?.uid === fbUser.uid ? prev : null));
+
       try {
         const verified = await syncVerifiedUser(fbUser);
         if (!isMounted) return;

@@ -4,6 +4,7 @@ import http from "node:http";
 import mongoose from "mongoose";
 import XLSX from "xlsx";
 
+import { env } from "../src/config/env.js";
 import { createApp } from "../src/app.js";
 import { createReportService } from "../src/services/reportService.js";
 import { createImportService } from "../src/services/importService.js";
@@ -17,6 +18,10 @@ import {
   classifyAxiosOrMetaError,
   MetaApiService,
 } from "../src/services/metaApiService.js";
+import {
+  ApifyTokenManager,
+  sanitizeApifyText,
+} from "../src/services/apifyTokenManager.js";
 import { parseSpreadsheetBuffer } from "../src/utils/fileParser.js";
 import { normalizeSocialUrl } from "../src/utils/urlNormalizer.js";
 
@@ -199,7 +204,7 @@ function createMemoryModel(name, uniqueKeys = []) {
     async create(payload) {
       const now = new Date();
       const doc = {
-        _id: new mongoose.Types.ObjectId(),
+        _id: payload._id ? cloneVal(payload._id) : new mongoose.Types.ObjectId(),
         ...cloneVal(payload),
         createdAt: payload.createdAt || now,
         updatedAt: payload.updatedAt || now,
@@ -432,14 +437,19 @@ function createMemoryModel(name, uniqueKeys = []) {
 }
 
 function createTestLegacyAuthMiddleware() {
+  const legacyOrgId = "6b124b0aed5d560d18420001";
   return {
     requireAuth(req, _res, next) {
       const role = String(req.headers["x-admin-role"] || "member").trim().toLowerCase();
+      req.organizationId = legacyOrgId;
       req.user = {
         uid: "test-legacy-uid",
         email: "legacy-test@workreports.local",
         name: "Legacy Test",
         role,
+        organizationId: legacyOrgId,
+        organizationName: "Legacy Test Organization",
+        organizationRole: "owner",
         emailVerified: true,
         provider: "password",
       };
@@ -486,7 +496,17 @@ function createTestEnvironment(metaFetcherOverride = null) {
     },
   };
 
-  const reportService = createReportService(models);
+  const legacyOrgId = "6b124b0aed5d560d18420001";
+  const rawReportService = createReportService(models);
+  const reportService = {
+    ...rawReportService,
+    createClient(payload, opts = {}) {
+      return rawReportService.createClient(payload, {
+        organizationId: legacyOrgId,
+        ...opts,
+      });
+    },
+  };
   const importService = createImportService({
     ...models,
     enqueueImportJob: async (jobId) => {
@@ -3604,7 +3624,10 @@ test("POST entry & batch refresh endpoints update live metrics cleanly, preserve
     metaApiService: stubMetaApiService,
   });
 
-  const client = await refreshSvc.createClient({ name: "Refresh Client" });
+  const client = await refreshSvc.createClient(
+    { name: "Refresh Client" },
+    { organizationId: "6b124b0aed5d560d18420001" }
+  );
   const report = await refreshSvc.createReport(client.id, {
     title: "Refresh Verification Report",
     status: "Published",
@@ -3860,11 +3883,30 @@ test("Firebase Auth middleware protects internal and Super Admin APIs with stric
   );
 
   const env = createTestEnvironment();
-  const client = await env.reportService.createClient({ name: "Auth Security Client" });
-  const report = await env.reportService.createReport(client.id, {
-    title: "Protected Report",
-    status: "Published",
+  const sharedOrgId = new mongoose.Types.ObjectId();
+  await env.models.User.create({
+    uid: "uid-claim-admin",
+    email: "claimadmin@example.com",
+    name: "Claim Admin",
+    role: "super_admin",
+    organizationId: sharedOrgId,
+    organizationName: "Shared Test Org",
+    organizationRole: "owner",
+    inviteStatus: "active",
+    emailVerified: true,
   });
+  const client = await env.reportService.createClient(
+    { name: "Auth Security Client" },
+    { organizationId: String(sharedOrgId) }
+  );
+  const report = await env.reportService.createReport(
+    client.id,
+    {
+      title: "Protected Report",
+      status: "Published",
+    },
+    { organizationId: String(sharedOrgId) }
+  );
   const entry = await env.models.WorkEntry.create({
     clientId: new mongoose.Types.ObjectId(client.id),
     reportId: new mongoose.Types.ObjectId(report.id),
@@ -4569,3 +4611,1167 @@ test("Production CORS handles preflight OPTIONS, /api/auth/me, error responses, 
     await new Promise((resolve) => devServer.close(resolve));
   }
 });
+
+test("Multi-account organization isolation protects Athea JIO IPO data, assigns fresh orgs on signup, blocks ID traversal, and allows explicit Athea members", async () => {
+  const env = createTestEnvironment();
+  const atheaOrgId = new mongoose.Types.ObjectId("6b124b0aed5d560d1842e77e");
+  const atheaClientId = new mongoose.Types.ObjectId("6b0fe080726964ac3c29bdb1");
+  const jioReportId = new mongoose.Types.ObjectId("6b0fe094b5b68e9275ce6840");
+
+  // Seed existing Athea Super Admin + JIO IPO Client + Report + WorkEntry matching production IDs
+  await env.models.User.create({
+    _id: atheaOrgId,
+    uid: "uid-athea-owner",
+    email: "atheatechlab@gmail.com",
+    name: "Renuka Pangam",
+    role: "super_admin",
+    organizationId: atheaOrgId,
+    organizationName: "Athea",
+    organizationRole: "owner",
+    inviteStatus: "active",
+    emailVerified: true,
+  });
+
+  await env.models.Client.create({
+    _id: atheaClientId,
+    organizationId: atheaOrgId,
+    createdByUid: "uid-athea-owner",
+    name: "JIO IPO",
+    industry: "Telecom & Digital",
+    status: "Active",
+  });
+
+  const jioToken = "wr_tok_jioipo_isolation_test";
+  await env.models.Report.create({
+    _id: jioReportId,
+    organizationId: atheaOrgId,
+    createdByUid: "uid-athea-owner",
+    clientId: atheaClientId,
+    title: "December 2026  JIO IPO",
+    periodStart: new Date("2026-12-01"),
+    periodEnd: new Date("2026-12-31"),
+    status: "Published",
+    publicToken: jioToken,
+  });
+
+  const jioEntry = await env.models.WorkEntry.create({
+    clientId: atheaClientId,
+    reportId: jioReportId,
+    postUrl: "https://www.instagram.com/reel/DfCu8PWzym0/",
+    normalizedUrl: "https://instagram.com/reel/DfCu8PWzym0/",
+    platform: "Instagram",
+    category: "Reel",
+    deliverable: "JIO IPO Reel",
+    date: "2026-12-01",
+    views: 736,
+    likes: 42,
+    comments: 5,
+    status: "Published",
+  });
+
+  const tokenDirectory = {
+    "tok-athea-owner": {
+      uid: "uid-athea-owner",
+      email: "atheatechlab@gmail.com",
+      email_verified: true,
+      name: "Renuka Pangam",
+      firebase: { sign_in_provider: "password" },
+    },
+    "tok-new-indep": {
+      uid: "uid-new-indep",
+      email: "founder@independent.io",
+      email_verified: true,
+      name: "Independent Founder",
+      firebase: { sign_in_provider: "password" },
+    },
+    "tok-athea-member-unverified": {
+      uid: "uid-athea-spoof",
+      email: "member@athea.com",
+      email_verified: false, // Must NEVER claim pending invite while unverified!
+      name: "Spoof Member",
+      firebase: { sign_in_provider: "password" },
+    },
+    "tok-athea-member-verified": {
+      uid: "uid-athea-member",
+      email: "member@athea.com",
+      email_verified: true,
+      name: "Athea Team Member",
+      firebase: { sign_in_provider: "google.com" },
+    },
+  };
+
+  const app = createApp({
+    reportService: env.reportService,
+    importService: env.importService,
+    UserModel: env.models.User,
+    superAdminEmails: ["atheatechlab@gmail.com"],
+    verifyIdToken: async (token) => {
+      if (!tokenDirectory[token]) {
+        const err = new Error("Invalid ID token.");
+        err.code = "auth/argument-error";
+        throw err;
+      }
+      return tokenDirectory[token];
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    // TEST A: Existing Athea account logs in and accesses JIO IPO client/report/entries
+    const atheaMe = await fetch(`${baseUrl}/auth/me`, {
+      headers: { Authorization: "Bearer tok-athea-owner" },
+    });
+    assert.equal(atheaMe.status, 200);
+    const atheaMeJson = await atheaMe.json();
+    assert.equal(atheaMeJson.user.organizationId, String(atheaOrgId));
+    assert.equal(atheaMeJson.user.organizationName, "Athea");
+
+    const atheaClients = await (
+      await fetch(`${baseUrl}/clients`, {
+        headers: { Authorization: "Bearer tok-athea-owner" },
+      })
+    ).json();
+    assert.equal(atheaClients.clients.length, 1);
+    assert.equal(atheaClients.clients[0].id, String(atheaClientId));
+
+    const atheaJioReport = await fetch(
+      `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}`,
+      { headers: { Authorization: "Bearer tok-athea-owner" } }
+    );
+    assert.equal(atheaJioReport.status, 200);
+    const atheaJioJson = await atheaJioReport.json();
+    assert.equal(atheaJioJson.report.title, "December 2026  JIO IPO");
+    assert.equal(atheaJioJson.report.stats.totalViews, 736);
+
+    // TEST B: Brand-new independent account gets its own isolated organization & sees 0 Athea data
+    const indepMe = await (
+      await fetch(`${baseUrl}/auth/me`, {
+        headers: { Authorization: "Bearer tok-new-indep" },
+      })
+    ).json();
+    assert.ok(indepMe.user.organizationId);
+    assert.notEqual(indepMe.user.organizationId, String(atheaOrgId));
+    assert.equal(indepMe.user.organizationRole, "owner");
+
+    const indepClientsList = await (
+      await fetch(`${baseUrl}/clients`, {
+        headers: { Authorization: "Bearer tok-new-indep" },
+      })
+    ).json();
+    assert.deepEqual(indepClientsList.clients, []);
+
+    // Forged organizationId in POST /clients and POST /auth/sync-profile MUST be ignored
+    const spoofSync = await (
+      await fetch(`${baseUrl}/auth/sync-profile`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-new-indep",
+        },
+        body: JSON.stringify({
+          name: "New Name",
+          organizationId: String(atheaOrgId),
+          role: "super_admin",
+        }),
+      })
+    ).json();
+    assert.notEqual(spoofSync.user.organizationId, String(atheaOrgId));
+    assert.equal(spoofSync.user.role, "user");
+
+    const createdIndepClientRes = await fetch(`${baseUrl}/clients`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-new-indep",
+      },
+      body: JSON.stringify({
+        name: "Independent Brand",
+        organizationId: String(atheaOrgId), // Must be ignored by server!
+      }),
+    });
+    assert.equal(createdIndepClientRes.status, 201);
+    const createdIndepClient = await createdIndepClientRes.json();
+    assert.equal(
+      String(createdIndepClient.client.organizationId),
+      indepMe.user.organizationId
+    );
+    assert.notEqual(
+      String(createdIndepClient.client.organizationId),
+      String(atheaOrgId)
+    );
+
+    // Athea must NEVER see the independent user's client either!
+    const atheaClientsAfter = await (
+      await fetch(`${baseUrl}/clients`, {
+        headers: { Authorization: "Bearer tok-athea-owner" },
+      })
+    ).json();
+    assert.equal(atheaClientsAfter.clients.length, 1);
+    assert.equal(atheaClientsAfter.clients[0].id, String(atheaClientId));
+
+    // TEST C: Independent account trying direct ID/URL access to Athea / JIO IPO gets 404 (or 403)
+    const crossTenantReads = [
+      ["GET", `${baseUrl}/clients/${atheaClientId}`],
+      ["PATCH", `${baseUrl}/clients/${atheaClientId}`],
+      ["GET", `${baseUrl}/clients/${atheaClientId}/reports`],
+      ["POST", `${baseUrl}/clients/${atheaClientId}/reports`],
+      ["GET", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}`],
+      ["PATCH", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}`],
+      ["POST", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/toggle-publish`],
+      ["POST", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/new-link`],
+      ["GET", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/entries`],
+      ["GET", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/entries/export`],
+      ["POST", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/entries/bulk-delete`],
+      ["GET", `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}/imports`],
+    ];
+    for (const [method, url] of crossTenantReads) {
+      const res = await fetch(url, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-new-indep",
+        },
+        body:
+          method === "POST" || method === "PATCH"
+            ? JSON.stringify({ title: "Hijack", entryIds: [String(jioEntry._id)] })
+            : undefined,
+      });
+      assert.ok(
+        res.status === 404 || res.status === 403,
+        `Expected 404 or 403 for ${method} ${url}, got ${res.status}`
+      );
+    }
+
+    // Verify JIO IPO report and entry were completely untouched after all cross-tenant attempts
+    const jioStillIntact = await env.models.WorkEntry.findById(jioEntry._id).lean();
+    assert.equal(jioStillIntact.views, 736);
+    assert.equal(jioStillIntact.likes, 42);
+    assert.equal(jioStillIntact.comments, 5);
+
+    // TEST E: Authorized Athea invitation grants member access cleanly ONLY after email verification
+    const indepInviteAttempt = await fetch(`${baseUrl}/auth/organization/members`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-athea-owner",
+      },
+      body: JSON.stringify({ email: "member@athea.com", name: "Athea Analyst" }),
+    });
+    assert.equal(indepInviteAttempt.status, 201);
+
+    // Unverified user with that email must NOT claim the pending Athea invite
+    const unverifiedMemberMe = await (
+      await fetch(`${baseUrl}/auth/me`, {
+        headers: { Authorization: "Bearer tok-athea-member-unverified" },
+      })
+    ).json();
+    assert.notEqual(unverifiedMemberMe.user.organizationId, String(atheaOrgId));
+
+    // Verified invited Athea member joins Athea org cleanly and accesses JIO IPO report
+    const verifiedMemberMe = await (
+      await fetch(`${baseUrl}/auth/me`, {
+        headers: { Authorization: "Bearer tok-athea-member-verified" },
+      })
+    ).json();
+    assert.equal(verifiedMemberMe.user.organizationId, String(atheaOrgId));
+    assert.equal(verifiedMemberMe.user.organizationRole, "member");
+
+    const memberClientsRes = await (
+      await fetch(`${baseUrl}/clients`, {
+        headers: { Authorization: "Bearer tok-athea-member-verified" },
+      })
+    ).json();
+    assert.equal(memberClientsRes.clients.length, 1);
+    assert.equal(memberClientsRes.clients[0].id, String(atheaClientId));
+
+    const memberJioRes = await fetch(
+      `${baseUrl}/clients/${atheaClientId}/reports/${jioReportId}`,
+      { headers: { Authorization: "Bearer tok-athea-member-verified" } }
+    );
+    assert.equal(memberJioRes.status, 200);
+    assert.equal((await memberJioRes.json()).report.stats.totalViews, 736);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Automatic & reliable Views collection: IG/FB Graph video insights, Apify quota failover, freshness reuse, concurrent locks, error preservation, credential diagnostics, and cron auth", async () => {
+  const orgId = new mongoose.Types.ObjectId();
+  const clientId = new mongoose.Types.ObjectId();
+  const reportId = new mongoose.Types.ObjectId();
+
+  // Mock in-memory stores supporting WorkEntry, Client, Report, and viewsSyncLock
+  const entries = [
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.instagram.com/reel/IgMissingApify1/",
+      normalizedUrl: "https://instagram.com/reel/IgMissingApify1/",
+      platform: "Instagram",
+      category: "Reel",
+      page: "@creator_gated",
+      pagePostId: "IgMissingApify1",
+      views: null,
+      likes: 410,
+      comments: 19,
+      shares: null,
+      metricOverrides: { views: null, likes: null, shares: null, comments: null },
+      metricStatus: "partial",
+      metricDetails: { views: { status: "unavailable", reason: "Initial missing views" } },
+      dataSource: "Instagram Public Live Data",
+      fetchedAt: null,
+      lastUpdatedAt: null,
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.instagram.com/reel/IgFreshSkip2/",
+      normalizedUrl: "https://instagram.com/reel/IgFreshSkip2/",
+      platform: "Instagram",
+      category: "Reel",
+      page: "@creator_fresh",
+      pagePostId: "IgFreshSkip2",
+      views: 92000,
+      likes: 1200,
+      comments: 55,
+      shares: null,
+      metricOverrides: { views: null, likes: null, shares: null, comments: null },
+      metricStatus: "verified",
+      metricDetails: { views: { status: "verified", reason: "" } },
+      dataSource: "Instagram Reels Grid Live Data",
+      fetchedAt: new Date(),
+      lastUpdatedAt: new Date(),
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.instagram.com/reel/IgStalePreserve3/",
+      normalizedUrl: "https://instagram.com/reel/IgStalePreserve3/",
+      platform: "Instagram",
+      category: "Reel",
+      page: "@creator_ratelimit",
+      pagePostId: "IgStalePreserve3",
+      views: 5400,
+      likes: 330,
+      comments: 28,
+      shares: null,
+      metricOverrides: { views: null, likes: null, shares: null, comments: null },
+      metricStatus: "verified",
+      metricDetails: { views: { status: "verified", reason: "" } },
+      dataSource: "Instagram Reels Grid Live Data",
+      fetchedAt: new Date(Date.now() - 48 * 3600 * 1000),
+      lastUpdatedAt: new Date(Date.now() - 48 * 3600 * 1000),
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.facebook.com/reel/777888999000/",
+      normalizedUrl: "https://facebook.com/reel/777888999000/",
+      platform: "Facebook",
+      category: "Reel",
+      page: "Brand FB Page",
+      pagePostId: "777888999000",
+      views: null,
+      likes: 88,
+      comments: 14,
+      shares: 9,
+      metricOverrides: { views: null, likes: null, shares: null, comments: null },
+      metricStatus: "partial",
+      metricDetails: { views: { status: "unavailable", reason: "Missing FB reel views" } },
+      dataSource: "Facebook Public Live Data",
+      fetchedAt: null,
+      lastUpdatedAt: null,
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.instagram.com/p/IgStaticNull4/",
+      normalizedUrl: "https://instagram.com/p/IgStaticNull4/",
+      platform: "Instagram",
+      category: "Static Post",
+      page: "@static_creator",
+      pagePostId: "IgStaticNull4",
+      views: null,
+      likes: 205,
+      comments: 11,
+      shares: null,
+      metricStatus: "verified",
+      metricDetails: {
+        views: { status: "not_applicable", reason: "Static post has no views" },
+      },
+      dataSource: "Instagram Public Live Data",
+      fetchedAt: new Date(),
+      lastUpdatedAt: new Date(),
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      clientId,
+      reportId,
+      postUrl: "https://www.facebook.com/photo?fbid=1234567890",
+      normalizedUrl: "https://facebook.com/photo?fbid=1234567890",
+      platform: "Facebook",
+      category: "Static Post",
+      page: "Brand FB Page",
+      pagePostId: "1234567890",
+      views: null,
+      likes: 77,
+      comments: 6,
+      shares: 2,
+      metricStatus: "verified",
+      metricDetails: {
+        views: { status: "not_applicable", reason: "Static post has no views" },
+      },
+      dataSource: "Facebook Public Live Data",
+      fetchedAt: new Date(),
+      lastUpdatedAt: new Date(),
+    },
+  ];
+
+  const reportDoc = {
+    _id: reportId,
+    organizationId: orgId,
+    clientId,
+    title: "Automated Views Sync Test Report",
+    projectName: "Campaign",
+    owner: "Ops",
+    periodStart: new Date("2026-12-01"),
+    periodEnd: new Date("2026-12-31"),
+    status: "Published",
+    publicToken: "wr_tok_auto_views_test",
+    metricOverrides: { totalViews: null, totalLikes: null, totalComments: null, totalShares: null },
+    viewsSyncLock: { lockedBy: "", lockedAt: null, expiresAt: null },
+  };
+
+  function matchSimpleFilter(doc, filter = {}) {
+    if (!filter || typeof filter !== "object") return true;
+    for (const [key, val] of Object.entries(filter)) {
+      if (key === "$and") {
+        if (!val.every((clause) => matchSimpleFilter(doc, clause))) return false;
+        continue;
+      }
+      if (key === "$or") {
+        if (!val.some((clause) => matchSimpleFilter(doc, clause))) return false;
+        continue;
+      }
+      const parts = key.split(".");
+      let cur = doc;
+      for (const p of parts) {
+        cur = cur?.[p];
+      }
+      if (val && typeof val === "object" && !(val instanceof Date) && !(val instanceof mongoose.Types.ObjectId) && !Array.isArray(val) && !(val instanceof RegExp)) {
+        if ("$eq" in val && String(cur) !== String(val.$eq)) return false;
+        if ("$ne" in val && String(cur ?? "") === String(val.$ne ?? "")) return false;
+        if ("$gt" in val && !(String(cur) > String(val.$gt))) return false;
+        if ("$lt" in val) {
+          const curMs = cur instanceof Date ? cur.getTime() : cur ? new Date(cur).getTime() : null;
+          const cmpMs = val.$lt instanceof Date ? val.$lt.getTime() : new Date(val.$lt).getTime();
+          if (curMs === null || Number.isNaN(curMs) || !(curMs < cmpMs)) return false;
+        }
+        if ("$lte" in val) {
+          const curMs = cur instanceof Date ? cur.getTime() : cur ? new Date(cur).getTime() : null;
+          const cmpMs = val.$lte instanceof Date ? val.$lte.getTime() : new Date(val.$lte).getTime();
+          if (curMs === null || Number.isNaN(curMs) || !(curMs <= cmpMs)) return false;
+        }
+        if ("$in" in val && !val.$in.map(String).includes(String(cur))) return false;
+        if ("$exists" in val) {
+          const exists = cur !== undefined;
+          if (Boolean(val.$exists) !== exists) return false;
+        }
+        continue;
+      }
+      if (val instanceof RegExp) {
+        if (!val.test(String(cur || ""))) return false;
+        continue;
+      }
+      if (val === null) {
+        if (cur !== null && cur !== undefined) return false;
+      } else if (String(cur) !== String(val)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const makeCursor = (rows) => {
+    let list = [...rows];
+    const cursor = {
+      sort(spec = {}) {
+        if (spec._id === 1) {
+          list.sort((a, b) => String(a._id).localeCompare(String(b._id)));
+        }
+        return cursor;
+      },
+      limit(n) {
+        list = list.slice(0, n);
+        return cursor;
+      },
+      select() {
+        return cursor;
+      },
+      lean: async () => list.map((d) => ({ ...d, metricDetails: structuredClone(d.metricDetails || {}) })),
+      then: (res, rej) => Promise.resolve(list).then(res, rej),
+    };
+    return cursor;
+  };
+
+  const ClientModel = {
+    findOne: (filter) => ({
+      select: () => ({
+        lean: async () =>
+          String(filter?._id) === String(clientId) &&
+          (!filter?.organizationId || String(filter.organizationId) === String(orgId))
+            ? { _id: clientId, organizationId: orgId, name: "Sync Client" }
+            : null,
+      }),
+    }),
+  };
+
+  const ReportModel = {
+    findOne: (filter) => ({
+      select: () => ({
+        lean: async () =>
+          (!filter?._id || String(filter._id) === String(reportId)) &&
+          (!filter?.organizationId || String(filter.organizationId) === String(orgId))
+            ? { ...reportDoc }
+            : null,
+      }),
+      lean: async () =>
+        (!filter?._id || String(filter._id) === String(reportId)) &&
+        (!filter?.organizationId || String(filter.organizationId) === String(orgId))
+          ? { ...reportDoc }
+          : null,
+    }),
+    find: () => ({
+      select: () => ({
+        lean: async () => [{ ...reportDoc }],
+      }),
+    }),
+    findOneAndUpdate: async (filter, update) => {
+      if (
+        filter?.["viewsSyncLock.expiresAt"] ||
+        (Array.isArray(filter?.$or) && filter.$or.some((c) => "viewsSyncLock.expiresAt" in c))
+      ) {
+        const exp = reportDoc.viewsSyncLock?.expiresAt;
+        if (exp && exp.getTime() > Date.now()) {
+          return null;
+        }
+      }
+      if (update?.$set) Object.assign(reportDoc, update.$set);
+      return { ...reportDoc };
+    },
+    updateOne: async (filter, update) => {
+      if (filter?.["viewsSyncLock.lockedBy"] && reportDoc.viewsSyncLock?.lockedBy !== filter["viewsSyncLock.lockedBy"]) {
+        return { modifiedCount: 0 };
+      }
+      if (update?.$set) Object.assign(reportDoc, update.$set);
+      return { modifiedCount: 1 };
+    },
+  };
+
+  const EntryModel = {
+    find: (filter) => makeCursor(entries.filter((e) => matchSimpleFilter(e, filter))),
+    findOne: (filter) => ({
+      lean: async () => {
+        const hit = entries.find((e) => matchSimpleFilter(e, filter));
+        return hit ? { ...hit, metricDetails: structuredClone(hit.metricDetails || {}) } : null;
+      },
+    }),
+    countDocuments: async (filter) => entries.filter((e) => matchSimpleFilter(e, filter)).length,
+    aggregate: async (pipeline = []) => {
+      const matchClause = pipeline.find((s) => s.$match)?.$match;
+      const matched = entries.filter((e) => matchSimpleFilter(e, matchClause || {}));
+      if (pipeline.some((s) => s.$group && s.$group.totalEntries)) {
+        const nums = (f) => matched.map((m) => m[f]).filter((v) => typeof v === "number");
+        const sum = (arr) => arr.reduce((a, b) => a + b, 0);
+        return [
+          {
+            totalEntries: matched.length,
+            reelsCount: matched.filter((m) => m.category === "Reel").length,
+            staticCount: matched.filter((m) => m.category === "Static Post").length,
+            totalViews: sum(nums("views")),
+            viewsAvailableCount: nums("views").length,
+            totalLikes: sum(nums("likes")),
+            likesAvailableCount: nums("likes").length,
+            totalShares: sum(nums("shares")),
+            sharesAvailableCount: nums("shares").length,
+            totalComments: sum(nums("comments")),
+            commentsAvailableCount: nums("comments").length,
+          },
+        ];
+      }
+      if (matched.length === 0) return [];
+      return [{ _id: reportId, clientId, pendingCount: matched.length }];
+    },
+    findOneAndUpdate: async (filter, update) => {
+      const idx = entries.findIndex((e) => matchSimpleFilter(e, filter));
+      if (idx === -1) return null;
+      const doc = entries[idx];
+      if (update?.$set) {
+        for (const [k, v] of Object.entries(update.$set)) {
+          if (k === "metricDetails.views") {
+            doc.metricDetails = { ...(doc.metricDetails || {}), views: v };
+          } else {
+            doc[k] = v;
+          }
+        }
+      }
+      return { ...doc, metricDetails: structuredClone(doc.metricDetails || {}) };
+    },
+  };
+
+  // Track external fetch counts & Apify run counts strictly
+  let apifyRunCount = 0;
+  let fbGraphVideoInsightsCalled = 0;
+  let metaFetchCalls = 0;
+
+  const mockApifyHttp = {
+    async get(url, config = {}) {
+      const tok = config?.params?.token;
+      if (url === "/users/me/limits") {
+        // Simulate exhausted primary token ($0.05 remaining) failing over cleanly to secondary ($4.95)
+        if (tok === "apify_tok_low_secret") {
+          return {
+            data: { data: { limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: 4.95 } } },
+          };
+        }
+        return {
+          data: { data: { limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: 0.05 } } },
+        };
+      }
+      if (url === "/actor-runs/run_apify_1") {
+        return { data: { data: { id: "run_apify_1", status: "SUCCEEDED", defaultDatasetId: "ds_1" } } };
+      }
+      if (url === "/datasets/ds_1/items") {
+        return {
+          data: [
+            { code: "IgMissingApify1", metrics: { ig_play_count: 140012, play_count: 140012, view_count: null } },
+          ],
+        };
+      }
+      throw new Error(`Unexpected Apify GET ${url}`);
+    },
+    async post(url, body, config = {}) {
+      assert.equal(config?.params?.token, "apify_tok_healthy_secret", "Must pick healthy backup Apify token automatically");
+      apifyRunCount += 1;
+      assert.deepEqual(body.urls, ["https://instagram.com/reel/IgMissingApify1/"]);
+      return {
+        data: { data: { id: "run_apify_1", status: "SUCCEEDED", defaultDatasetId: "ds_1" } },
+      };
+    },
+  };
+
+  // Fake Meta Graph HTTP simulating 190/492 Page Role + 2FA error cleanly for credential inspection,
+  // PLUS a dedicated healthy Graph MetaApiService instance to verify video_insights & reject reach/impressions
+  const failingGraphMeta = new MetaApiService({
+    apifyHttpClient: mockApifyHttp,
+    apifyTokens: [
+      { envName: "APIFY_TOKEN", token: "apify_tok_low_secret" },
+      { envName: "APIFY_TOKEN1", token: "apify_tok_healthy_secret" },
+    ],
+    httpClient: {
+      async get(url) {
+        if (url === "/me") {
+          const err = new Error("HTTP 400");
+          err.response = {
+            status: 400,
+            data: { error: { code: 190, error_subcode: 492, message: "2FA required for Page admin." } },
+          };
+          throw err;
+        }
+        if (url === "/debug_token") {
+          const err = new Error("HTTP 400");
+          err.response = { status: 400, data: { error: { code: 190, message: "Invalid signature" } } };
+          throw err;
+        }
+        throw new Error(`Unexpected Meta GET ${url}`);
+      },
+    },
+    publicHttpClient: { async get() { return { data: "" }; } },
+  });
+  failingGraphMeta.getAccessToken = () => "meta_secret_token_never_expose";
+
+  // 1) Credential diagnostics: verifies failover quota detection + 190/492 error without exposing ANY secret value
+  const diag = await failingGraphMeta.inspectCredentials();
+  assert.equal(diag.meta.tokenStatus, "role_or_2fa_required");
+  assert.equal(diag.apify.accounts[0].usable, false);
+  assert.equal(diag.apify.accounts[1].usable, true);
+  assert.equal(diag.apify.accounts[1].remainingUsd, 4.95);
+  const serializedDiag = JSON.stringify(diag);
+  assert.equal(serializedDiag.includes("meta_secret_token_never_expose"), false);
+  assert.equal(serializedDiag.includes("apify_tok_healthy_secret"), false);
+  assert.equal(serializedDiag.includes("apify_tok_low_secret"), false);
+
+  // 2) Official Facebook Video Insights & Instagram Graph Views metric validation (never substitute plays/reach)
+  const healthyGraphMeta = new MetaApiService({
+    apifyHttpClient: mockApifyHttp,
+    apifyTokens: [],
+    httpClient: {
+      async get(url, config = {}) {
+        if (url === "/me/accounts") {
+          return { data: { data: [{ id: "page_1", name: "Official Page", instagram_business_account: { id: "ig_biz_1" } }] } };
+        }
+        if (url === "/page_1_777888999000") {
+          return {
+            data: {
+              id: "page_1_777888999000",
+              message: "Official FB Reel",
+              attachments: { data: [{ media_type: "video", target: { id: "vid_777" } }] },
+              reactions: { summary: { total_count: 88 } },
+              comments: { summary: { total_count: 14 } },
+              shares: { count: 9 },
+            },
+          };
+        }
+        if (url === "/vid_777/video_insights") {
+          fbGraphVideoInsightsCalled += 1;
+          assert.equal(config.params.metric, "total_video_views");
+          return { data: { data: [{ name: "total_video_views", values: [{ value: 33445 }] }] } };
+        }
+        if (url === "/ig_biz_1/media") {
+          return { data: { data: [{ id: "ig_media_plays_only", shortcode: "PlaysOnly1", media_type: "REELS", media_product_type: "REELS", like_count: 50, comments_count: 4 }] } };
+        }
+        if (url === "/ig_media_plays_only/insights") {
+          // Return only deprecated/non-views "plays" & "reach" — MUST be rejected (views stays null)
+          return {
+            data: {
+              data: [
+                { name: "plays", values: [{ value: 99999 }] },
+                { name: "reach", values: [{ value: 88888 }] },
+              ],
+            },
+          };
+        }
+        throw new Error(`Unexpected Graph GET ${url}`);
+      },
+    },
+    publicHttpClient: { async get() { return { data: "" }; } },
+  });
+
+  const fbOfficialRes = await healthyGraphMeta.fetchFacebookGraphMetrics({
+    normalizedUrl: "https://facebook.com/reel/777888999000/",
+    inferredCategory: "Reel",
+    pagePostId: "777888999000",
+    token: "valid_tok",
+  });
+  assert.equal(fbGraphVideoInsightsCalled, 1);
+  assert.equal(fbOfficialRes.views, 33445);
+  assert.equal(fbOfficialRes.metricDetails.views.status, "verified");
+
+  const igRejectedPlays = await healthyGraphMeta.fetchInstagramGraphMetrics({
+    normalizedUrl: "https://instagram.com/reel/PlaysOnly1/",
+    inferredCategory: "Reel",
+    pagePostId: "PlaysOnly1",
+    token: "valid_tok",
+  });
+  assert.equal(igRejectedPlays.views, null, "Must never substitute plays or reach for IG Graph views");
+
+  // 3) Full ReportService automatic sync test (Grid -> Apify batch failover, fresh reuse, 429 error preserves old views)
+  const capturedLogs = [];
+  const fakeMetaForSync = {
+    async fetchPostMetrics({ normalizedUrl, platform, inferredCategory, allowApifyFallback }) {
+      metaFetchCalls += 1;
+      assert.notEqual(
+        normalizedUrl,
+        "https://instagram.com/reel/IgFreshSkip2/",
+        "Fresh verified entry must NOT trigger external fetch"
+      );
+      if (normalizedUrl.includes("IgStalePreserve3")) {
+        const err = new Error("Rate limit 429 exceeded");
+        err.code = "RATE_LIMITED";
+        err.retryable = true;
+        throw err;
+      }
+      if (normalizedUrl.includes("IgMissingApify1")) {
+        if (allowApifyFallback) {
+          const apifyMap = await failingGraphMeta.fetchInstagramReelsViaApify([
+            { shortcode: "IgMissingApify1", postUrl: normalizedUrl },
+          ]);
+          const matched = apifyMap.resultsByShortcode.get("IgMissingApify1");
+          return {
+            views: matched.views,
+            category: "Reel",
+            dataSource: matched.source,
+            metricDetails: { views: { status: "verified", reason: "" } },
+            fetchedAt: new Date(),
+          };
+        }
+        return {
+          views: null,
+          category: "Reel",
+          dataSource: "Instagram Public Live Data",
+          metricDetails: {
+            views: { status: "unavailable", reason: "IG Grid login gated", errorCode: "IG_GRID_LOGIN_GATED" },
+          },
+          fetchedAt: new Date(),
+        };
+      }
+      if (platform === "Facebook" && inferredCategory === "Reel") {
+        return {
+          views: 33445,
+          category: "Reel",
+          dataSource: "Facebook Public Live Data",
+          metricDetails: { views: { status: "verified", reason: "" } },
+          fetchedAt: new Date(),
+        };
+      }
+      return {
+        views: null,
+        category: "Static Post",
+        dataSource: `${platform} Public Live Data`,
+        metricDetails: { views: { status: "not_applicable", reason: "Static post" } },
+        fetchedAt: new Date(),
+      };
+    },
+    async fetchInstagramReelsViaApify(items) {
+      return failingGraphMeta.fetchInstagramReelsViaApify(items);
+    },
+    async inspectCredentials(opts) {
+      return failingGraphMeta.inspectCredentials(opts);
+    },
+  };
+
+  const syncService = createReportService({
+    Client: ClientModel,
+    Report: ReportModel,
+    WorkEntry: EntryModel,
+    metaApiService: fakeMetaForSync,
+    logger: { log: (msg) => capturedLogs.push(JSON.parse(msg)) },
+  });
+
+  // 3a) Test concurrency lock when report is already locked by another worker
+  reportDoc.viewsSyncLock = {
+    lockedBy: "other-worker",
+    lockedAt: new Date(),
+    expiresAt: new Date(Date.now() + 60000),
+  };
+  const skippedLockCycle = await syncService.runAutomaticViewsSyncCycle();
+  assert.equal(skippedLockCycle.reportsLockedSkipped, 1);
+  assert.equal(apifyRunCount, 0);
+
+  // Release lock and run automatic sync cycle
+  reportDoc.viewsSyncLock = { lockedBy: "", lockedAt: null, expiresAt: null };
+  const cycle = await syncService.runAutomaticViewsSyncCycle({
+    allowApifyFallback: true,
+    maxBatchesPerReport: 2,
+  });
+
+  assert.equal(cycle.reportsSynced, 1);
+  assert.equal(cycle.apifyResolvedCount, 1);
+  assert.equal(apifyRunCount, 1, "Apify must run ONCE as single batch for missing IG Reel only");
+  assert.equal(entries[0].views, 140012, "Missing IG Reel persisted Apify ig_play_count");
+  assert.equal(entries[0].likes, 410, "Likes preserved");
+  assert.equal(entries[0].comments, 19, "Comments preserved");
+  assert.equal(entries[1].views, 92000, "Fresh IG Reel preserved untouched");
+  assert.equal(entries[2].views, 5400, "Rate-limited stale Reel MUST preserve existing 5400 views");
+  assert.equal(entries[2].likes, 330, "Rate-limited stale Reel Likes preserved");
+  assert.equal(entries[2].comments, 28, "Rate-limited stale Reel Comments preserved");
+  assert.equal(entries[2].metricDetails.views.errorCode, "RATE_LIMITED");
+  assert.ok(entries[2].metricDetails.views.attemptedAt instanceof Date);
+  assert.equal(entries[3].views, 33445, "FB Reel updated cleanly");
+  assert.equal(entries[4].views, null, "IG Static post stays null");
+  assert.equal(entries[5].views, null, "FB Static post stays null");
+
+  // 3b) Re-running immediately skips ALL fresh entries & cooling-down failures without re-hitting Apify or Meta!
+  const beforeSecondCalls = metaFetchCalls;
+  const secondCycle = await syncService.runAutomaticViewsSyncCycle({
+    allowApifyFallback: true,
+  });
+  assert.equal(secondCycle.processed, 0, "Cooldown & freshness prevent repeated duplicate sync calls");
+  assert.equal(metaFetchCalls, beforeSecondCalls);
+  assert.equal(apifyRunCount, 1, "Repeated cycle must NOT trigger duplicate Apify run");
+
+  // 3c) Concurrent single-entry refresh on the same entry shares in-flight call (1 fetch instead of 2)
+  const beforeConcurrentCalls = metaFetchCalls;
+  const [concA, concB] = await Promise.all([
+    syncService.refreshWorkEntryMetrics(String(clientId), String(reportId), String(entries[4]._id), { organizationId: String(orgId) }),
+    syncService.refreshWorkEntryMetrics(String(clientId), String(reportId), String(entries[4]._id), { organizationId: String(orgId) }),
+  ]);
+  assert.equal(metaFetchCalls - beforeConcurrentCalls, 1, "Concurrent calls on same entry must dedupe into 1 upstream fetch");
+  assert.equal(concA.entry.views, null);
+  assert.equal(concB.entry.views, null);
+
+  // Verify structured audit log entries recorded cleanly
+  assert.ok(capturedLogs.some((l) => l.contentId === "IgMissingApify1" && l.success === true && l.views === 140012));
+  assert.ok(capturedLogs.some((l) => l.contentId === "IgStalePreserve3" && l.success === false && l.preservedExistingViews === true));
+
+  // 4) Cron & diagnostics route auth test
+  const cronApp = createApp({
+    reportService: syncService,
+    cronSecret: "cron_test_secret_123",
+    verifyIdToken: async (tok) => {
+      if (tok === "super-admin-tok") {
+        return { uid: "sa_uid", email: "sa@athea.com", email_verified: true };
+      }
+      if (tok === "member-tok") {
+        return { uid: "mem_uid", email: "mem@athea.com", email_verified: true };
+      }
+      throw new Error("bad tok");
+    },
+    UserModel: {
+      findOne: (q) => ({
+        lean: async () =>
+          q?.uid === "sa_uid"
+            ? { uid: "sa_uid", email: "sa@athea.com", role: "super_admin", organizationId: orgId, organizationRole: "owner" }
+            : { uid: "mem_uid", email: "mem@athea.com", role: "member", organizationId: orgId, organizationRole: "member" },
+      }),
+      findOneAndUpdate: async (q) =>
+        q?.uid === "sa_uid"
+          ? { uid: "sa_uid", email: "sa@athea.com", role: "super_admin", organizationId: orgId, organizationRole: "owner" }
+          : { uid: "mem_uid", email: "mem@athea.com", role: "member", organizationId: orgId, organizationRole: "member" },
+    },
+    superAdminEmails: ["sa@athea.com"],
+    superAdminUids: ["sa_uid"],
+  });
+
+  const cronSrv = cronApp.listen(0);
+  await new Promise((resolve) => cronSrv.once("listening", resolve));
+  try {
+    const cronBase = `http://127.0.0.1:${cronSrv.address().port}/api`;
+    const unauthRes = await fetch(`${cronBase}/cron/views-sync`, { method: "POST" });
+    assert.equal(unauthRes.status, 401);
+
+    const memberRes = await fetch(`${cronBase}/cron/views-sync`, {
+      method: "POST",
+      headers: { Authorization: "Bearer member-tok" },
+    });
+    assert.equal(memberRes.status, 403);
+
+    const adminSyncRes = await fetch(`${cronBase}/cron/views-sync`, {
+      method: "POST",
+      headers: { Authorization: "Bearer super-admin-tok" },
+    });
+    assert.equal(adminSyncRes.status, 200);
+    assert.equal((await adminSyncRes.json()).success, true);
+
+    const cronSecretRes = await fetch(`${cronBase}/cron/views-sync/diagnostics`, {
+      headers: { Authorization: "Bearer cron_test_secret_123" },
+    });
+    assert.equal(cronSecretRes.status, 200);
+    const cronDiagJson = await cronSecretRes.json();
+    assert.equal(cronDiagJson.success, true);
+    assert.ok(Array.isArray(cronDiagJson.recentRefreshLogs));
+    assert.equal(cronDiagJson.credentials.meta.tokenStatus, "role_or_2fa_required");
+  } finally {
+    await new Promise((resolve) => cronSrv.close(resolve));
+  }
+});
+
+test("Apify multi-token rotation handles 403 platform-feature-disabled, 401 invalid vs 429 rate-limit backoff, cooldown skip, shared account detection, duplicate run protection, and total exhaustion", async () => {
+  // 1) Env config picks APIFY_TOKEN as primary and APIFY_TOKEN_2 as secondary (if present in .env)
+  if (process.env.APIFY_TOKEN && process.env.APIFY_TOKEN_2) {
+    assert.equal(env.apify.tokens[0].label, "primary");
+    assert.equal(env.apify.tokens[0].envName, "APIFY_TOKEN");
+    assert.equal(env.apify.tokens[1].label, "secondary");
+    assert.equal(env.apify.tokens[1].envName, "APIFY_TOKEN_2");
+  }
+
+  let fakeNow = 1_700_000_000_000;
+  const sleepCalls = [];
+  const callLog = [];
+  let postRunCount = 0;
+  let primaryRateLimitFailCount = 0;
+  let primaryMode = "feature_disabled"; // "feature_disabled" | "rate_limit_then_ok" | "invalid_401" | "exhausted_402"
+  let secondaryMode = "ok"; // "ok" | "exhausted" | "shared_account"
+
+  const mgr = new ApifyTokenManager({
+    nowFn: () => fakeNow,
+    sleepFn: async (ms) => {
+      sleepCalls.push(ms);
+    },
+    tokens: [
+      { label: "primary", envName: "APIFY_TOKEN", token: "apify_api_SECRET_PRIMARY_111" },
+      { label: "secondary", envName: "APIFY_TOKEN_2", token: "apify_api_SECRET_SECONDARY_222" },
+    ],
+    httpClient: {
+      async get(url, config = {}) {
+        const tok = config?.params?.token;
+        const who = tok === "apify_api_SECRET_PRIMARY_111" ? "primary" : "secondary";
+        callLog.push(`GET ${url} [${who}]`);
+
+        if (url === "/users/me") {
+          return {
+            data: {
+              data: {
+                id:
+                  who === "primary"
+                    ? "acc_primary_id"
+                    : secondaryMode === "shared_account"
+                      ? "acc_primary_id"
+                      : "acc_secondary_id",
+              },
+            },
+          };
+        }
+        if (url === "/users/me/limits") {
+          if (who === "primary" && primaryMode === "exhausted_402") {
+            return { data: { data: { limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: 4.98 } } } };
+          }
+          if (who === "secondary" && secondaryMode === "exhausted") {
+            return { data: { data: { limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: 4.99 } } } };
+          }
+          return { data: { data: { limits: { maxMonthlyUsageUsd: 5 }, current: { monthlyUsageUsd: 0.5 } } } };
+        }
+        if (url === "/actor-runs/run_dup_check") {
+          // Simulate transient 429 during polling on same runId -> MUST backoff & resume WITHOUT creating duplicate run
+          if (primaryRateLimitFailCount === 0) {
+            primaryRateLimitFailCount += 1;
+            const err = new Error("Rate limit exceeded");
+            err.response = { status: 429, headers: { "retry-after": "1" }, data: { error: { type: "rate-limit-exceeded", message: "Slow down" } } };
+            throw err;
+          }
+          return { data: { data: { id: "run_dup_check", status: "SUCCEEDED", defaultDatasetId: "ds_dup_check" } } };
+        }
+        if (url === "/datasets/ds_dup_check/items") {
+          return { data: [{ code: "DupReel1", metrics: { ig_play_count: 81818 } }] };
+        }
+        if (url.startsWith("/actor-runs/")) {
+          return { data: { data: { id: "run_sec_1", status: "SUCCEEDED", defaultDatasetId: "ds_sec_1" } } };
+        }
+        if (url === "/datasets/ds_sec_1/items") {
+          return { data: [{ code: "SecReel1", metrics: { ig_play_count: 55221 } }] };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      },
+      async post(url, body, config = {}) {
+        const tok = config?.params?.token;
+        const who = tok === "apify_api_SECRET_PRIMARY_111" ? "primary" : "secondary";
+        callLog.push(`POST ${url} [${who}]`);
+        postRunCount += 1;
+
+        if (who === "primary" && primaryMode === "feature_disabled") {
+          const err = new Error(`HTTP 403 for token=${tok}`);
+          err.response = {
+            status: 403,
+            data: { error: { type: "platform-feature-disabled", message: "Actor run feature disabled on free quota" } },
+          };
+          throw err;
+        }
+        if (who === "primary" && primaryMode === "invalid_401") {
+          const err = new Error(`Invalid token ${tok}`);
+          err.response = {
+            status: 401,
+            data: { error: { type: "user-or-token-not-found", message: "Authentication token is not valid" } },
+          };
+          throw err;
+        }
+        if (who === "primary" && primaryMode === "rate_limit_then_ok") {
+          if (primaryRateLimitFailCount === 0) {
+            primaryRateLimitFailCount += 1;
+            const err = new Error("Too many requests");
+            err.response = {
+              status: 429,
+              headers: { "retry-after": "2" },
+              data: { error: { type: "rate-limit", message: "Rate limit exceeded" } },
+            };
+            throw err;
+          }
+          return { data: { data: { id: "run_dup_check", status: "RUNNING", defaultDatasetId: "ds_dup_check" } } };
+        }
+
+        return { data: { data: { id: "run_sec_1", status: "SUCCEEDED", defaultDatasetId: "ds_sec_1" } } };
+      },
+    },
+  });
+
+  // Scenario A: Primary hits HTTP 403 platform-feature-disabled -> auto-rotates to secondary and succeeds
+  const runA = await mgr.runActorBatch({
+    input: { urls: ["https://instagram.com/reel/SecReel1/"] },
+    pollIntervalMs: 0,
+  });
+  assert.equal(runA.tokenLabel, "secondary");
+  assert.equal(runA.items[0].metrics.ig_play_count, 55221);
+
+  // Scenario B: Subsequent call within 30m cooldown skips disabled primary immediately (0 calls to primary!)
+  callLog.length = 0;
+  const runB = await mgr.runActorBatch({
+    input: { urls: ["https://instagram.com/reel/SecReel1/"] },
+    pollIntervalMs: 0,
+  });
+  assert.equal(runB.tokenLabel, "secondary");
+  assert.equal(
+    callLog.some((entry) => entry.includes("[primary]")),
+    false,
+    "Disabled primary must be skipped cleanly until recheck interval expires"
+  );
+
+  // Scenario C: Recheck interval passes -> HTTP 429 rate-limit uses backoff and SUCCEEDS on primary + poll 429 retries SAME runId without duplicate Actor start!
+  fakeNow += 31 * 60 * 1000;
+  primaryMode = "rate_limit_then_ok";
+  primaryRateLimitFailCount = 0;
+  postRunCount = 0;
+  sleepCalls.length = 0;
+  const runC = await mgr.runActorBatch({
+    input: { urls: ["https://instagram.com/reel/DupReel1/"] },
+    pollIntervalMs: 0,
+    rateLimitBackoffMs: 100,
+  });
+  assert.equal(runC.tokenLabel, "primary", "429 throttling must NOT falsely mark primary exhausted");
+  assert.equal(runC.items[0].metrics.ig_play_count, 81818);
+  assert.equal(postRunCount, 2, "2 POST calls total (1 initial 429 + 1 retry), ZERO duplicate runs after runId existed during poll");
+  assert.ok(sleepCalls.includes(2000) || sleepCalls.length >= 1, "Rate-limit backoff applied");
+
+  // Scenario D: Expired/invalid 401 token marks primary invalid separately and switches cleanly without leaking token
+  mgr.clearHealthState();
+  primaryMode = "invalid_401";
+  const metaSvc = new MetaApiService({ apifyManager: mgr, publicHttpClient: { async get() { return { data: "" }; } } });
+  const diagInvalid = await metaSvc.inspectCredentials();
+  assert.equal(diagInvalid.apify.accounts[0].status, "healthy");
+  const runD = await metaSvc.fetchInstagramReelsViaApify([{ shortcode: "SecReel1" }], { pollIntervalMs: 0 });
+  assert.equal(runD.tokenLabel, "secondary");
+  assert.equal(runD.resultsByShortcode.get("SecReel1").views, 55221);
+  const diagAfter401 = await mgr.getDiagnostics();
+  assert.equal(diagAfter401.accounts[0].status, "invalid");
+  assert.equal(diagAfter401.accounts[0].errorCode, "APIFY_TOKEN_INVALID");
+  const serializedAll = JSON.stringify(diagAfter401);
+  assert.equal(serializedAll.includes("apify_api_SECRET_PRIMARY_111"), false);
+  assert.equal(serializedAll.includes("apify_api_SECRET_SECONDARY_222"), false);
+
+  // Scenario E: Both tokens exhausted/unavailable -> clean failure with no secret exposure
+  mgr.clearHealthState();
+  primaryMode = "exhausted_402";
+  secondaryMode = "exhausted";
+  const failedBatch = await metaSvc.fetchInstagramReelsViaApify([{ shortcode: "SecReel1" }], { pollIntervalMs: 0 });
+  assert.equal(failedBatch.resultsByShortcode.size, 0);
+  assert.equal(failedBatch.errorCode, "APIFY_CREDITS_EXHAUSTED");
+  assert.match(failedBatch.reason, /primary.*secondary/i);
+  assert.equal(failedBatch.reason.includes("apify_api_SECRET"), false);
+
+  // Scenario F: Shared account detection stops redundant credit failover when two tokens share same userId
+  mgr.clearHealthState();
+  primaryMode = "feature_disabled";
+  secondaryMode = "shared_account";
+  const sharedRun = await mgr.runActorBatch({
+    input: { urls: ["https://instagram.com/reel/SecReel1/"] },
+    pollIntervalMs: 0,
+  }).catch((e) => e);
+  // Pre-seed shared IDs via diagnostics first, then verify exhaustion propagates across shared account
+  assert.equal(sharedRun.tokenLabel, "secondary"); // Before IDs cached, POST tries secondary
+  mgr.clearHealthState();
+  const sharedDiag = await mgr.getDiagnostics();
+  assert.equal(sharedDiag.accounts[1].sharesAccountWith, "primary");
+  primaryMode = "feature_disabled";
+  const propagatedErr = await mgr
+    .runActorBatch({ input: { urls: ["https://instagram.com/reel/SecReel1/"] }, pollIntervalMs: 0 })
+    .catch((e) => e);
+  assert.equal(propagatedErr instanceof Error, true);
+  assert.equal(propagatedErr.code, "APIFY_PLATFORM_FEATURE_DISABLED");
+  assert.match(propagatedErr.message, /shares.*account|secondary skipped/i);
+
+  // Verify sanitizeApifyText redacts URL query params & bearer secrets
+  const redacted = sanitizeApifyText(
+    "Error calling ?token=apify_api_SECRET_PRIMARY_111 with Bearer xyz123",
+    [{ label: "primary", token: "apify_api_SECRET_PRIMARY_111" }]
+  );
+  assert.equal(redacted.includes("apify_api_SECRET_PRIMARY_111"), false);
+  assert.equal(redacted.includes("xyz123"), false);
+});
+
+

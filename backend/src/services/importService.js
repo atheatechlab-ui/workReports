@@ -20,6 +20,39 @@ function assertValidObjectId(id, label = "ID") {
   }
 }
 
+function resolveOrganizationObjectId(organizationId) {
+  if (organizationId === undefined) return null;
+  const raw = String(organizationId || "").trim();
+  if (!raw || !mongoose.Types.ObjectId.isValid(raw)) {
+    throw httpError("Forbidden: valid organization membership required.", 403);
+  }
+  return new mongoose.Types.ObjectId(raw);
+}
+
+async function verifyScopedClientReport(
+  ClientModel,
+  ReportModel,
+  clientId,
+  reportId,
+  organizationId
+) {
+  const orgObjId = resolveOrganizationObjectId(organizationId);
+  const clientFilter = orgObjId
+    ? { _id: clientId, organizationId: orgObjId }
+    : { _id: clientId };
+  const reportFilter = orgObjId
+    ? { _id: reportId, clientId, organizationId: orgObjId }
+    : { _id: reportId, clientId };
+
+  const [client, report] = await Promise.all([
+    ClientModel.findOne(clientFilter).lean(),
+    ReportModel.findOne(reportFilter).lean(),
+  ]);
+  if (!client) throw httpError("Client not found", 404);
+  if (!report) throw httpError("Report not found for this client", 404);
+  return { client, report, orgObjId };
+}
+
 function serializeJob(jobDoc) {
   if (!jobDoc) return null;
   const obj = jobDoc.toObject ? jobDoc.toObject() : jobDoc;
@@ -51,17 +84,18 @@ export function createImportService(deps = {}) {
       rows = [],
       fileName = "",
       defaults = {},
+      organizationId,
     }) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
 
-      const [client, report] = await Promise.all([
-        ClientModel.findById(clientId).lean(),
-        ReportModel.findOne({ _id: reportId, clientId }).lean(),
-      ]);
-
-      if (!client) throw httpError("Client not found", 404);
-      if (!report) throw httpError("Report not found for this client", 404);
+      const { client, report, orgObjId } = await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
 
       if (!Array.isArray(rows) || rows.length === 0) {
         throw httpError("At least one URL is required for import.", 400);
@@ -243,8 +277,10 @@ export function createImportService(deps = {}) {
       // 4. Create ImportJob document only after all child items are safely committed
       let job;
       try {
+        const resolvedOrgId = client.organizationId || orgObjId || null;
         job = await JobModel.create({
           _id: jobId,
+          ...(resolvedOrgId ? { organizationId: resolvedOrgId } : {}),
           clientId: client._id,
           reportId: report._id,
           sourceType,
@@ -291,9 +327,16 @@ export function createImportService(deps = {}) {
       return serializeJob(job);
     },
 
-    async listImportJobs(clientId, reportId) {
+    async listImportJobs(clientId, reportId, { organizationId } = {}) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
+      await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
       const jobs = await JobModel.find({ clientId, reportId })
         .sort({ createdAt: -1 })
         .limit(25)
@@ -301,10 +344,17 @@ export function createImportService(deps = {}) {
       return jobs.map(serializeJob);
     },
 
-    async getImportJob(clientId, reportId, jobId) {
+    async getImportJob(clientId, reportId, jobId, { organizationId } = {}) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
       assertValidObjectId(jobId, "jobId");
+      await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
 
       const job = await JobModel.findOne({
         _id: jobId,
@@ -319,11 +369,24 @@ export function createImportService(deps = {}) {
       clientId,
       reportId,
       jobId,
-      { page = 1, limit = 50, retryableOnly = false, includeResolved = false } = {}
+      {
+        page = 1,
+        limit = 50,
+        retryableOnly = false,
+        includeResolved = false,
+        organizationId,
+      } = {}
     ) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
       assertValidObjectId(jobId, "jobId");
+      await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
 
       const filter = { jobId, clientId, reportId };
       if (!includeResolved) filter.resolved = false;
@@ -368,11 +431,18 @@ export function createImportService(deps = {}) {
       clientId,
       reportId,
       jobId,
-      { includeNonRetryable = false } = {}
+      { includeNonRetryable = false, organizationId } = {}
     ) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
       assertValidObjectId(jobId, "jobId");
+      await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
 
       const job = await JobModel.findOne({ _id: jobId, clientId, reportId });
       if (!job) throw httpError("Import job not found", 404);
@@ -425,10 +495,17 @@ export function createImportService(deps = {}) {
       };
     },
 
-    async cancelImportJob(clientId, reportId, jobId) {
+    async cancelImportJob(clientId, reportId, jobId, { organizationId } = {}) {
       assertValidObjectId(clientId, "clientId");
       assertValidObjectId(reportId, "reportId");
       assertValidObjectId(jobId, "jobId");
+      await verifyScopedClientReport(
+        ClientModel,
+        ReportModel,
+        clientId,
+        reportId,
+        organizationId
+      );
 
       const job = await JobModel.findOne({ _id: jobId, clientId, reportId });
       if (!job) throw httpError("Import job not found", 404);

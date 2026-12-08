@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { User } from "../models/User.js";
 import { env } from "../config/env.js";
 import { verifyFirebaseIdToken } from "../config/firebaseAdmin.js";
@@ -6,6 +7,13 @@ function extractBearerToken(authHeader = "") {
   const raw = String(authHeader || "").trim();
   if (!raw.toLowerCase().startsWith("bearer ")) return "";
   return raw.slice(7).trim();
+}
+
+function buildDefaultOrganizationName(resolvedName = "", email = "") {
+  const base =
+    String(resolvedName || "").trim() ||
+    (email ? String(email).split("@")[0] : "Personal");
+  return `${base}'s Organization`;
 }
 
 function resolveServerAssignedRole(decodedToken, existingUser, superAdminConfig) {
@@ -107,12 +115,49 @@ export function createAuthMiddleware(options = {}) {
     const photoUrl = String(decoded.picture || "").trim();
 
     let userDoc = await UserModel.findOne({ uid }).lean();
-    const role = resolveServerAssignedRole(decoded, userDoc, superAdminConfig);
     const now = new Date();
     const resolvedName =
       tokenName || userDoc?.name || (email ? email.split("@")[0] : "User");
 
+    if (!userDoc && email && emailVerified) {
+      const pendingInvite = await UserModel.findOne({
+        email,
+        inviteStatus: "pending",
+      }).lean();
+      if (pendingInvite?.organizationId) {
+        const invitedRole = resolveServerAssignedRole(
+          decoded,
+          pendingInvite,
+          superAdminConfig
+        );
+        const claimedDoc = await UserModel.findOneAndUpdate(
+          { _id: pendingInvite._id, inviteStatus: "pending" },
+          {
+            $set: {
+              uid,
+              email,
+              name: resolvedName || pendingInvite.name,
+              photoUrl,
+              provider,
+              role: invitedRole,
+              organizationRole:
+                pendingInvite.organizationRole === "owner" ? "owner" : "member",
+              inviteStatus: "active",
+              emailVerified: true,
+              lastLoginAt: now,
+            },
+          },
+          { returnDocument: "after", new: true }
+        );
+        if (claimedDoc) {
+          userDoc = claimedDoc.toObject ? claimedDoc.toObject() : claimedDoc;
+        }
+      }
+    }
+
     if (!userDoc) {
+      const role = resolveServerAssignedRole(decoded, null, superAdminConfig);
+      const newOrgId = new mongoose.Types.ObjectId();
       userDoc = await UserModel.create({
         uid,
         email,
@@ -120,11 +165,23 @@ export function createAuthMiddleware(options = {}) {
         photoUrl,
         provider,
         role,
+        organizationId: newOrgId,
+        organizationName: buildDefaultOrganizationName(resolvedName, email),
+        organizationRole: "owner",
+        inviteStatus: "active",
         emailVerified,
         lastLoginAt: now,
       });
       userDoc = userDoc.toObject ? userDoc.toObject() : userDoc;
     } else {
+      const role = resolveServerAssignedRole(decoded, userDoc, superAdminConfig);
+      const ensuredOrgId =
+        userDoc.organizationId || new mongoose.Types.ObjectId();
+      const ensuredOrgName =
+        String(userDoc.organizationName || "").trim() ||
+        buildDefaultOrganizationName(resolvedName, email);
+      const ensuredOrgRole =
+        userDoc.organizationRole === "member" ? "member" : "owner";
       const updatedDoc = await UserModel.findOneAndUpdate(
         { uid },
         {
@@ -134,6 +191,10 @@ export function createAuthMiddleware(options = {}) {
             ...(photoUrl ? { photoUrl } : {}),
             provider,
             role,
+            organizationId: ensuredOrgId,
+            organizationName: ensuredOrgName,
+            organizationRole: ensuredOrgRole,
+            inviteStatus: "active",
             emailVerified,
             lastLoginAt: now,
           },
@@ -142,9 +203,18 @@ export function createAuthMiddleware(options = {}) {
       );
       if (updatedDoc) {
         userDoc = updatedDoc.toObject ? updatedDoc.toObject() : updatedDoc;
+      } else {
+        userDoc = {
+          ...userDoc,
+          organizationId: ensuredOrgId,
+          organizationName: ensuredOrgName,
+          organizationRole: ensuredOrgRole,
+        };
       }
     }
 
+    const organizationId = String(userDoc.organizationId);
+    req.organizationId = organizationId;
     req.user = {
       id: String(userDoc._id),
       uid: userDoc.uid,
@@ -153,6 +223,10 @@ export function createAuthMiddleware(options = {}) {
       photoUrl: userDoc.photoUrl || "",
       provider: userDoc.provider || provider,
       role: userDoc.role === "super_admin" ? "super_admin" : "user",
+      organizationId,
+      organizationName: userDoc.organizationName || "Organization Workspace",
+      organizationRole:
+        userDoc.organizationRole === "member" ? "member" : "owner",
       emailVerified: Boolean(userDoc.emailVerified),
     };
 
@@ -200,3 +274,15 @@ export function createAuthMiddleware(options = {}) {
 export const defaultAuthMiddleware = createAuthMiddleware();
 export const requireAuth = defaultAuthMiddleware.requireAuth;
 export const requireSuperAdmin = defaultAuthMiddleware.requireSuperAdmin;
+
+export function getRequiredOrganizationId(req) {
+  const orgId = String(
+    req?.organizationId || req?.user?.organizationId || ""
+  ).trim();
+  if (!orgId || !mongoose.Types.ObjectId.isValid(orgId)) {
+    const err = new Error("Forbidden: valid organization membership required.");
+    err.statusCode = 403;
+    throw err;
+  }
+  return orgId;
+}

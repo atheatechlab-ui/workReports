@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
 import axios from "axios";
-import { env } from "../config/env.js";
+import { env, isTestRuntime } from "../config/env.js";
 import { extractInstagramShortcode } from "../utils/urlNormalizer.js";
 import { computeMetaUsageCooldownMs, sleep } from "../utils/rateLimiter.js";
 import {
@@ -8,6 +8,7 @@ import {
   cleanInstagramUsername,
   extractInstagramUsernameFromHtml,
 } from "./instagramGridService.js";
+import { ApifyTokenManager, apifyTokenManager } from "./apifyTokenManager.js";
 
 const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 32, 613]);
 const PERMANENT_META_CODES = new Set([10, 100, 190, 200, 299, 803]);
@@ -542,6 +543,18 @@ export class MetaApiService {
         timeout: 10000,
         maxRedirects: 5,
       });
+    this.apifyManager =
+      options.apifyManager ||
+      (options.apifyHttpClient || options.apifyTokens
+        ? new ApifyTokenManager({
+            httpClient: options.apifyHttpClient,
+            tokens: options.apifyTokens,
+          })
+        : apifyTokenManager);
+    this.apifyHttpOverride = Boolean(
+      options.apifyHttpClient || options.apifyManager
+    );
+    this.inMemoryAccessToken = "";
     this.managedPagesCache = new Map();
     this.pendingManagedPages = new Map();
     this.igAccountIdsCache = new Map();
@@ -550,6 +563,7 @@ export class MetaApiService {
     this.pendingIgMediaFetches = new Map();
     this.fbFeedIndexCache = new Map();
     this.pendingFbFeedFetches = new Map();
+    this.inFlightApifyBatches = new Map();
     this.instagramGridService =
       options.instagramGridService ||
       new InstagramGridService({
@@ -567,6 +581,8 @@ export class MetaApiService {
     this.pendingIgMediaFetches.clear();
     this.fbFeedIndexCache.clear();
     this.pendingFbFeedFetches.clear();
+    this.inFlightApifyBatches.clear();
+    this.apifyManager.clearHealthState();
   }
 
   getCachedAuthFailure(cacheKey) {
@@ -593,7 +609,7 @@ export class MetaApiService {
   }
 
   getAccessToken() {
-    return env.meta.accessToken || "";
+    return this.inMemoryAccessToken || env.meta.accessToken || "";
   }
 
   isConfigured() {
@@ -706,6 +722,7 @@ export class MetaApiService {
     pagePostId,
     stats = null,
     skipOptionalMetadata = false,
+    allowApifyFallback = false,
   }) {
     if (env.meta.mockMode) {
       return this.buildMockResponse({
@@ -786,14 +803,125 @@ export class MetaApiService {
 
     if (platform === "Instagram") {
       if (stats) stats.publicFallbacks += 1;
-      return this.fetchInstagramPublic({
-        postUrl: normalizedUrl,
-        inferredCategory,
-        pageName,
-        pagePostId,
-        graphError,
-        skipOptionalMetadata,
-      });
+      let publicResult = null;
+      let publicError = null;
+      try {
+        publicResult = await this.fetchInstagramPublic({
+          postUrl: normalizedUrl,
+          inferredCategory,
+          pageName,
+          pagePostId,
+          graphError,
+          skipOptionalMetadata,
+        });
+      } catch (err) {
+        publicError = err;
+      }
+
+      const isLikelyReel =
+        (publicResult?.category || inferredCategory) === "Reel" ||
+        /\/reel\//i.test(normalizedUrl);
+      const needsApifyViews =
+        allowApifyFallback &&
+        isLikelyReel &&
+        (!publicResult ||
+          typeof publicResult.views !== "number" ||
+          !Number.isFinite(publicResult.views));
+
+      if (needsApifyViews) {
+        const shortcode =
+          extractInstagramShortcode(normalizedUrl) ||
+          publicResult?.pagePostId ||
+          pagePostId ||
+          "";
+        if (shortcode) {
+          const apifyLookup = await this.fetchInstagramReelsViaApify([
+            { shortcode, postUrl: normalizedUrl },
+          ]);
+          const matched = apifyLookup.resultsByShortcode.get(shortcode);
+          if (matched && typeof matched.views === "number") {
+            const now = new Date();
+            if (publicResult) {
+              const prevDetails = publicResult.metricDetails || {};
+              return {
+                ...publicResult,
+                views: matched.views,
+                dataSource: matched.source,
+                metricStatus:
+                  publicResult.likes !== null && publicResult.comments !== null
+                    ? "verified"
+                    : "partial",
+                metricDetails: {
+                  ...prevDetails,
+                  views: {
+                    status: "verified",
+                    reason: "",
+                    source: matched.source,
+                    contentId: shortcode,
+                  },
+                },
+                fetchedAt: now,
+                lastUpdatedAt: now,
+              };
+            }
+            return {
+              deliverable: `Instagram Reel (${shortcode})`,
+              caption: "",
+              thumbnail: "",
+              category: "Reel",
+              pagePostId: shortcode,
+              page: pageName || "@instagram",
+              views: matched.views,
+              likes: null,
+              shares: null,
+              comments: null,
+              metricStatus: "partial",
+              metricDetails: {
+                views: {
+                  status: "verified",
+                  reason: "",
+                  source: matched.source,
+                  contentId: shortcode,
+                },
+                likes: { status: "unavailable", reason: "Like count unavailable." },
+                shares: {
+                  status: "unavailable",
+                  reason: "Instagram does not expose share counts.",
+                },
+                comments: { status: "unavailable", reason: "Comment count unavailable." },
+              },
+              dataSource: matched.source,
+              fetchedAt: now,
+              lastUpdatedAt: now,
+            };
+          }
+          if (
+            publicResult &&
+            apifyLookup.reason &&
+            apifyLookup.errorCode !== "APIFY_DISABLED_IN_TEST"
+          ) {
+            const prevDetails = publicResult.metricDetails || {};
+            publicResult = {
+              ...publicResult,
+              metricDetails: {
+                ...prevDetails,
+                views: {
+                  ...(prevDetails.views || {}),
+                  errorCode: apifyLookup.errorCode || prevDetails.views?.errorCode || "",
+                  reason: prevDetails.views?.reason
+                    ? `${prevDetails.views.reason} (Apify fallback: ${apifyLookup.reason})`
+                    : apifyLookup.reason,
+                },
+              },
+            };
+          }
+        }
+      }
+
+      if (publicError) {
+        throw publicError;
+      }
+      return publicResult;
     }
 
     throw new MetaFetchError(`Unsupported platform: ${platform}`, {
@@ -931,7 +1059,7 @@ export class MetaApiService {
         });
         await this.checkRateLimitHeaders(insRes.headers);
         const metricObj = insRes.data?.data?.find(
-          (m) => m.name === "views" || (isReel && m.name === "plays")
+          (m) => m.name === "views" || m.name === "video_view_count"
         );
         const val = metricObj?.values?.[0]?.value;
         if (typeof val === "number") {
@@ -1216,7 +1344,54 @@ export class MetaApiService {
       attachment?.subattachments?.data?.[0]?.media?.image?.src ||
       "";
     const caption = found.message || found.story || found.name || found.caption || "";
-    const views = null;
+    let views = null;
+    let viewsReason = isReel
+      ? "Video view insights require dedicated Facebook Video Insights permissions."
+      : "Views are not provided by the platform for static Facebook posts.";
+    let viewsStatus = isReel ? "unavailable" : "not_applicable";
+
+    // Query official Facebook Video Insights only for Reels/videos; never substitute reach/impressions/likes.
+    if (isReel) {
+      const videoTargetId =
+        attachment?.target?.id ||
+        (postId && /^\d+$/.test(postId) ? postId : "") ||
+        found.id;
+      if (videoTargetId) {
+        try {
+          if (stats) stats.graphCalls += 1;
+          const videoInsightsRes = await this.http.get(
+            `/${videoTargetId}/video_insights`,
+            {
+              params: {
+                metric: "total_video_views",
+                access_token: effectiveToken,
+              },
+            }
+          );
+          await this.checkRateLimitHeaders(videoInsightsRes.headers);
+          const videoMetric = videoInsightsRes.data?.data?.find(
+            (m) =>
+              m.name === "total_video_views" ||
+              m.name === "post_video_views" ||
+              m.name === "views"
+          );
+          const rawVideoViews =
+            videoMetric?.values?.[0]?.value ?? videoMetric?.value;
+          if (typeof rawVideoViews === "number" && Number.isFinite(rawVideoViews)) {
+            views = Math.trunc(rawVideoViews);
+            viewsStatus = "verified";
+            viewsReason = "";
+          }
+        } catch (videoErr) {
+          const classified = classifyAxiosOrMetaError(videoErr);
+          if (classified.retryable || isNonRetryableTokenAuthError(classified)) {
+            throw classified;
+          }
+          viewsReason = classified.message || viewsReason;
+        }
+      }
+    }
+
     const now = new Date();
 
     return {
@@ -1232,17 +1407,15 @@ export class MetaApiService {
       shares,
       comments,
       metricStatus:
-        likes !== null || comments !== null || shares !== null
-          ? !isReel && likes !== null && comments !== null
-            ? "verified"
-            : "partial"
-          : "unavailable",
+        likes !== null && comments !== null && (!isReel || views !== null)
+          ? "verified"
+          : views !== null || likes !== null || comments !== null || shares !== null
+            ? "partial"
+            : "unavailable",
       metricDetails: {
         views: {
-          status: isReel ? "unavailable" : "not_applicable",
-          reason: isReel
-            ? "Video view insights require dedicated Facebook Video Insights permissions."
-            : "Views are not provided by the platform for static Facebook posts.",
+          status: viewsStatus,
+          reason: viewsReason,
         },
         likes: {
           status: likes !== null ? "verified" : "unavailable",
@@ -2143,6 +2316,265 @@ export class MetaApiService {
     }
 
     return "";
+  }
+
+  getConfiguredApifyTokens() {
+    return this.apifyManager.getConfiguredTokens();
+  }
+
+  async getApifyAccountQuota(tokenEntry, { forceRefresh = false } = {}) {
+    return this.apifyManager.inspectTokenQuota(tokenEntry, { forceRefresh });
+  }
+
+  async selectAvailableApifyToken(options = {}) {
+    return this.apifyManager.selectAvailableToken(options);
+  }
+
+  /**
+   * Batched Apify fallback for Instagram Reels ONLY when official Graph & Reels Grid
+   * extraction cannot verify Views. Uses the shared ApifyTokenManager for
+   * primary->secondary token rotation, 429 backoff, duplicate-job protection,
+   * and zero-secret logging, then matches items strictly by shortcode.
+   */
+  async fetchInstagramReelsViaApify(items = [], options = {}) {
+    const normalizedItems = [];
+    const seenCodes = new Set();
+    for (const rawItem of Array.isArray(items) ? items : []) {
+      const shortcode = String(
+        rawItem?.shortcode || extractInstagramShortcode(rawItem?.postUrl || "") || ""
+      ).trim();
+      if (!shortcode || seenCodes.has(shortcode)) continue;
+      seenCodes.add(shortcode);
+      normalizedItems.push({
+        shortcode,
+        postUrl:
+          rawItem?.postUrl || `https://www.instagram.com/reel/${shortcode}/`,
+      });
+    }
+
+    const resultsByShortcode = new Map();
+    if (normalizedItems.length === 0) {
+      return {
+        resultsByShortcode,
+        errorCode: null,
+        reason: "",
+        actorId: env.apify?.actorId || "",
+      };
+    }
+
+    const batchSlice = normalizedItems.slice(
+      0,
+      Math.max(1, Math.min(25, options.maxBatchSize || env.apify?.maxBatchSize || 15))
+    );
+    const batchKey = batchSlice
+      .map((item) => item.shortcode)
+      .sort()
+      .join(",");
+
+    if (this.inFlightApifyBatches.has(batchKey)) {
+      return this.inFlightApifyBatches.get(batchKey);
+    }
+
+    const actorId =
+      options.actorId ||
+      env.apify?.actorId ||
+      "patient_discovery~instagram-reel-analytics-by-url";
+    const pollIntervalMs = options.pollIntervalMs ?? 2500;
+    const timeoutMs = options.timeoutMs ?? 120000;
+
+    const runPromise = (async () => {
+      try {
+        const batchRun = await this.apifyManager.runActorBatch({
+          actorId,
+          input: { urls: batchSlice.map((item) => item.postUrl) },
+          pollIntervalMs,
+          timeoutMs,
+          minRemainingUsd: options.minRemainingUsd,
+          rateLimitBackoffMs: options.rateLimitBackoffMs,
+        });
+
+        for (const record of batchRun.items) {
+          const itemCode = String(
+            record?.code ||
+              record?.shortCode ||
+              extractInstagramShortcode(record?.url || record?.inputUrl || "") ||
+              ""
+          ).trim();
+          if (!itemCode || !seenCodes.has(itemCode)) continue;
+
+          const metricsObj = record?.metrics || {};
+          const rawPlay =
+            typeof metricsObj.ig_play_count === "number"
+              ? metricsObj.ig_play_count
+              : typeof metricsObj.play_count === "number"
+                ? metricsObj.play_count
+                : typeof record?.ig_play_count === "number"
+                  ? record.ig_play_count
+                  : typeof record?.play_count === "number"
+                    ? record.play_count
+                    : null;
+          if (
+            typeof rawPlay === "number" &&
+            Number.isFinite(rawPlay) &&
+            rawPlay >= 0
+          ) {
+            resultsByShortcode.set(itemCode, {
+              shortcode: itemCode,
+              views: Math.trunc(rawPlay),
+              rawField:
+                typeof metricsObj.ig_play_count === "number"
+                  ? "metrics.ig_play_count"
+                  : "play_count",
+              source: "Apify Instagram Reel Play Count",
+              actorId,
+              runId: batchRun.runId || "",
+              tokenLabel: batchRun.tokenLabel || "primary",
+              envName: batchRun.envName,
+            });
+          }
+        }
+
+        return {
+          resultsByShortcode,
+          errorCode: resultsByShortcode.size > 0 ? null : "APIFY_NO_VIEWS_RETURNED",
+          reason:
+            resultsByShortcode.size > 0
+              ? ""
+              : "Apify returned no verified Reel play counts for requested shortcodes.",
+          actorId,
+          runId: batchRun.runId || "",
+          tokenLabel: batchRun.tokenLabel || "primary",
+          envName: batchRun.envName,
+        };
+      } catch (err) {
+        return {
+          resultsByShortcode,
+          errorCode: err?.code || "APIFY_REQUEST_FAILED",
+          reason: this.apifyManager.sanitize(
+            err?.message || "Apify Actor execution failed."
+          ),
+          actorId,
+          runId: err?.runId || "",
+          tokenLabel: err?.tokenLabel || "",
+        };
+      } finally {
+        this.inFlightApifyBatches.delete(batchKey);
+      }
+    })();
+
+    this.inFlightApifyBatches.set(batchKey, runPromise);
+    return runPromise;
+  }
+
+  /**
+   * Inspects configured Meta Graph API & Apify credential health without exposing
+   * any token values or secrets. Optionally exchanges Meta token via fb_exchange_token
+   * when META_APP_ID & META_APP_SECRET are valid.
+   */
+  async inspectCredentials({ attemptRefresh = false } = {}) {
+    const token = this.getAccessToken();
+    const metaDiag = {
+      configured: Boolean(token),
+      envVars: ["META_PAGE_ACCESS_TOKEN", "META_APP_ID", "META_APP_SECRET", "META_PAGE_ID", "INSTAGRAM_ACCOUNT_ID"],
+      apiVersion: this.apiVersion,
+      appConfigured: Boolean(env.meta.appId && env.meta.appSecret),
+      pageIdConfigured: Boolean(env.meta.pageId),
+      instagramAccountIdConfigured: Boolean(env.meta.instagramAccountId),
+      tokenStatus: token ? "unknown" : "unconfigured",
+      errorCode: null,
+      errorSubcode: null,
+      message: token ? "" : "META_PAGE_ACCESS_TOKEN is not configured.",
+      scopes: [],
+      refreshAttempted: false,
+      refreshedInMemory: false,
+    };
+
+    if (token) {
+      if (attemptRefresh && env.meta.appId && env.meta.appSecret) {
+        metaDiag.refreshAttempted = true;
+        try {
+          const exRes = await this.http.get("/oauth/access_token", {
+            params: {
+              grant_type: "fb_exchange_token",
+              client_id: env.meta.appId,
+              client_secret: env.meta.appSecret,
+              fb_exchange_token: token,
+            },
+          });
+          if (exRes.data?.access_token) {
+            this.inMemoryAccessToken = String(exRes.data.access_token).trim();
+            metaDiag.refreshedInMemory = true;
+          }
+        } catch (exErr) {
+          const classified = classifyAxiosOrMetaError(exErr);
+          metaDiag.refreshErrorCode = classified.code;
+          metaDiag.refreshMessage = classified.message;
+        }
+      }
+
+      const activeToken = this.getAccessToken();
+      try {
+        const meRes = await this.http.get("/me", {
+          params: { fields: "id,name", access_token: activeToken },
+        });
+        metaDiag.tokenStatus = "valid";
+        metaDiag.actorName = meRes.data?.name || "";
+        metaDiag.message = "Meta Graph token authenticated cleanly.";
+      } catch (meErr) {
+        const classified = classifyAxiosOrMetaError(meErr);
+        const rawErr = meErr?.response?.data?.error || {};
+        metaDiag.tokenStatus =
+          classified.code === "META_PAGE_ROLE_OR_2FA_REQUIRED"
+            ? "role_or_2fa_required"
+            : classified.code === "META_TOKEN_EXPIRED"
+              ? "expired"
+              : "error";
+        metaDiag.errorCode = rawErr.code || classified.code;
+        metaDiag.errorSubcode = rawErr.error_subcode || null;
+        metaDiag.message = classified.message;
+      }
+
+      if (env.meta.appId && env.meta.appSecret) {
+        try {
+          const dbgRes = await this.http.get("/debug_token", {
+            params: {
+              input_token: activeToken,
+              access_token: `${env.meta.appId}|${env.meta.appSecret}`,
+            },
+          });
+          const dbg = dbgRes.data?.data || {};
+          metaDiag.isValid = Boolean(dbg.is_valid);
+          metaDiag.scopes = Array.isArray(dbg.scopes) ? dbg.scopes : [];
+          metaDiag.expiresAt = dbg.expires_at
+            ? new Date(dbg.expires_at * 1000).toISOString()
+            : null;
+        } catch (dbgErr) {
+          const rawDbg = dbgErr?.response?.data?.error || {};
+          metaDiag.debugTokenErrorCode = rawDbg.code || "DEBUG_TOKEN_FAILED";
+          metaDiag.debugTokenMessage =
+            rawDbg.message || dbgErr?.message || "Could not verify Meta app signature.";
+        }
+      }
+    }
+
+    const apifyDiag = await this.apifyManager.getDiagnostics();
+
+    return {
+      meta: metaDiag,
+      apify: apifyDiag,
+      instagramGrid: {
+        browserExecutableDetected: Boolean(
+          this.instagramGridService?.resolveBrowserExecutablePath?.()
+        ),
+      },
+      scheduler: {
+        intervalMinutes: env.viewsSync?.intervalMinutes ?? 7,
+        staleAfterHours: env.viewsSync?.staleAfterHours ?? 24,
+        attemptCooldownMinutes: env.viewsSync?.attemptCooldownMinutes ?? 60,
+        enableApifyFallback: Boolean(env.viewsSync?.enableApifyFallback),
+        cronSecretConfigured: Boolean(env.viewsSync?.cronSecret),
+      },
+    };
   }
 
   buildMockResponse({

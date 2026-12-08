@@ -2,6 +2,16 @@ import mongoose from "mongoose";
 
 const clientSchema = new mongoose.Schema(
   {
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
+    createdByUid: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     name: {
       type: String,
       required: [true, "Client name is required"],
@@ -56,6 +66,7 @@ const clientSchema = new mongoose.Schema(
 );
 
 clientSchema.index({ name: 1 });
+clientSchema.index({ organizationId: 1, createdAt: -1 });
 
 export const Client =
   mongoose.models.Client || mongoose.model("Client", clientSchema);

@@ -117,8 +117,15 @@ export function AppLayout({
   const { user, logout } = useAuth();
 
   useEffect(() => {
-    if (!user) return undefined;
+    if (!user?.uid) {
+      setClients([]);
+      setLoaded(false);
+      setClientQuery("");
+      return undefined;
+    }
     let active = true;
+    setClients([]);
+    setLoaded(false);
     clientsApi
       .list()
       .then((data) => {
@@ -134,7 +141,7 @@ export function AppLayout({
     return () => {
       active = false;
     };
-  }, [location.pathname, user]);
+  }, [location.pathname, user?.uid, user?.organizationId]);
 
   async function handleLogout() {
     if (loggingOut) return;
@@ -357,6 +364,11 @@ export function AppLayout({
                   <p className="truncate text-[11px] text-slate-400">
                     {user.email}
                   </p>
+                  {user.organizationName ? (
+                    <p className="truncate text-[10px] font-medium text-indigo-300/90">
+                      {user.organizationName}
+                    </p>
+                  ) : null}
                 </div>
               </div>
 

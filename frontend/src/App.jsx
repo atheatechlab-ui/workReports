@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import {
   BrowserRouter,
   Navigate,
@@ -36,7 +37,11 @@ function ProtectedRoute({ children }) {
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
-  return children;
+  return (
+    <Fragment key={`${user.uid}:${user.organizationId || ""}`}>
+      {children}
+    </Fragment>
+  );
 }
 
 function App() {

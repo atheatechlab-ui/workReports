@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { importService as defaultImportService } from "../services/importService.js";
+import { getRequiredOrganizationId } from "../middleware/authMiddleware.js";
 import { parseSpreadsheetBuffer } from "../utils/fileParser.js";
 
 function parseJsonRows(body = {}) {
@@ -51,6 +52,7 @@ export function createImportsController(service = defaultImportService) {
   return {
     async submit(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const { clientId, reportId } = req.params;
         let sourceType;
         let rows;
@@ -85,6 +87,7 @@ export function createImportsController(service = defaultImportService) {
           rows,
           fileName,
           defaults,
+          organizationId,
         });
 
         res.status(202).json({ success: true, job });
@@ -95,9 +98,11 @@ export function createImportsController(service = defaultImportService) {
 
     async listJobs(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const jobs = await service.listImportJobs(
           req.params.clientId,
-          req.params.reportId
+          req.params.reportId,
+          { organizationId }
         );
         res.json({ success: true, jobs });
       } catch (err) {
@@ -107,10 +112,12 @@ export function createImportsController(service = defaultImportService) {
 
     async getJob(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const job = await service.getImportJob(
           req.params.clientId,
           req.params.reportId,
-          req.params.jobId
+          req.params.jobId,
+          { organizationId }
         );
         res.json({ success: true, job });
       } catch (err) {
@@ -120,6 +127,7 @@ export function createImportsController(service = defaultImportService) {
 
     async getFailures(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const result = await service.getFailedItems(
           req.params.clientId,
           req.params.reportId,
@@ -129,6 +137,7 @@ export function createImportsController(service = defaultImportService) {
             limit: req.query.limit,
             retryableOnly: req.query.retryableOnly === "true",
             includeResolved: req.query.includeResolved === "true",
+            organizationId,
           }
         );
         res.json({ success: true, ...result });
@@ -139,12 +148,14 @@ export function createImportsController(service = defaultImportService) {
 
     async retryFailures(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const result = await service.retryFailedItems(
           req.params.clientId,
           req.params.reportId,
           req.params.jobId,
           {
             includeNonRetryable: req.body?.includeNonRetryable === true,
+            organizationId,
           }
         );
         res.status(202).json({ success: true, ...result });
@@ -155,10 +166,12 @@ export function createImportsController(service = defaultImportService) {
 
     async cancelJob(req, res, next) {
       try {
+        const organizationId = getRequiredOrganizationId(req);
         const job = await service.cancelImportJob(
           req.params.clientId,
           req.params.reportId,
-          req.params.jobId
+          req.params.jobId,
+          { organizationId }
         );
         res.json({ success: true, job });
       } catch (err) {

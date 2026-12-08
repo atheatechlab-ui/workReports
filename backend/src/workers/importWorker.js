@@ -1,6 +1,9 @@
+import { env, isTestRuntime } from "../config/env.js";
+import { isDBConnected } from "../config/db.js";
 import { ImportJob } from "../models/ImportJob.js";
 import { ImportJobItem } from "../models/ImportJobItem.js";
 import { processImportJob } from "./importProcessor.js";
+import { reportService } from "../services/reportService.js";
 
 /**
  * Singleton MongoDB-backed background import processor.
@@ -16,6 +19,39 @@ class MongoImportWorker {
     this.activePromise = null;
     this.pendingQueue = [];
     this.queuedSet = new Set();
+    this.viewsSyncTimer = null;
+    this.viewsSyncInitialTimer = null;
+    this.viewsSyncRunning = false;
+    this.lastViewsSyncAt = null;
+    this.lastViewsSyncSummary = null;
+  }
+
+  async runAutomaticViewsSyncPass() {
+    if (this.stopping || this.viewsSyncRunning || !isDBConnected()) {
+      return null;
+    }
+    this.viewsSyncRunning = true;
+    try {
+      const summary = await reportService.runAutomaticViewsSyncCycle({
+        ownerTag: `in-process-${process.pid}`,
+      });
+      this.lastViewsSyncAt = new Date().toISOString();
+      this.lastViewsSyncSummary = {
+        reportsSynced: summary.reportsSynced,
+        processed: summary.processed,
+        updatedCount: summary.updatedCount,
+        apifyResolvedCount: summary.apifyResolvedCount,
+        failedCount: summary.failedCount,
+      };
+      return summary;
+    } catch (err) {
+      console.warn(
+        `[ImportWorker] Automatic views sync cycle warning: ${err?.message || err}`
+      );
+      return null;
+    } finally {
+      this.viewsSyncRunning = false;
+    }
   }
 
   start() {
@@ -25,6 +61,36 @@ class MongoImportWorker {
     this.initialized = true;
     this.stopping = false;
     console.log("[ImportWorker] MongoDB background import processor initialized.");
+
+    const isServerless = Boolean(
+      process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    );
+    const intervalMinutes = env.viewsSync?.intervalMinutes ?? 7;
+    if (
+      !isServerless &&
+      !isTestRuntime() &&
+      intervalMinutes > 0
+    ) {
+      const intervalMs = intervalMinutes * 60 * 1000;
+      this.viewsSyncInitialTimer = setTimeout(() => {
+        this.viewsSyncInitialTimer = null;
+        this.runAutomaticViewsSyncPass();
+      }, 15000);
+      if (typeof this.viewsSyncInitialTimer.unref === "function") {
+        this.viewsSyncInitialTimer.unref();
+      }
+
+      this.viewsSyncTimer = setInterval(() => {
+        this.runAutomaticViewsSyncPass();
+      }, intervalMs);
+      if (typeof this.viewsSyncTimer.unref === "function") {
+        this.viewsSyncTimer.unref();
+      }
+      console.log(
+        `[ImportWorker] Automatic views sync scheduler active (every ${intervalMinutes}m).`
+      );
+    }
+
     return { alreadyInitialized: false };
   }
 
@@ -144,6 +210,10 @@ class MongoImportWorker {
       running: this.isProcessingLoop,
       activeJobId: this.activeJobId,
       queuedCount: this.pendingQueue.length,
+      viewsSyncActive: Boolean(this.viewsSyncTimer),
+      viewsSyncRunning: this.viewsSyncRunning,
+      lastViewsSyncAt: this.lastViewsSyncAt,
+      lastViewsSyncSummary: this.lastViewsSyncSummary,
       mode: isServerless ? "serverless_external_worker_required" : "in_process",
     };
   }
@@ -152,6 +222,15 @@ class MongoImportWorker {
     this.stopping = true;
     this.pendingQueue = [];
     this.queuedSet.clear();
+
+    if (this.viewsSyncInitialTimer) {
+      clearTimeout(this.viewsSyncInitialTimer);
+      this.viewsSyncInitialTimer = null;
+    }
+    if (this.viewsSyncTimer) {
+      clearInterval(this.viewsSyncTimer);
+      this.viewsSyncTimer = null;
+    }
 
     if (this.activePromise) {
       await Promise.race([

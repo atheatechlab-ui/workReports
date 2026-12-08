@@ -11,6 +11,30 @@ const metricFieldStatusSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    platform: {
+      type: String,
+      default: "",
+    },
+    contentType: {
+      type: String,
+      default: "",
+    },
+    contentId: {
+      type: String,
+      default: "",
+    },
+    source: {
+      type: String,
+      default: "",
+    },
+    errorCode: {
+      type: String,
+      default: "",
+    },
+    attemptedAt: {
+      type: Date,
+      default: null,
+    },
   },
   { _id: false }
 );
@@ -186,6 +210,7 @@ workEntrySchema.index({ reportId: 1, normalizedUrl: 1 }, { unique: true });
 // Efficient client/report isolated filtering & newest-date-first grouping
 workEntrySchema.index({ clientId: 1, reportId: 1, date: -1, createdAt: -1 });
 workEntrySchema.index({ reportId: 1, category: 1, date: -1, createdAt: -1 });
+workEntrySchema.index({ reportId: 1, category: 1, views: 1, fetchedAt: 1 });
 workEntrySchema.index({ reportId: 1, status: 1, date: -1 });
 
 export const WorkEntry =

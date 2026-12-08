@@ -1,12 +1,13 @@
 import path from "path";
 import { fileURLToPath } from "url";
 import { connectDB, disconnectDB } from "./src/config/db.js";
-import "./src/config/env.js";
+import { env, isTestRuntime } from "./src/config/env.js";
 import { ImportJob as ImportJobModel } from "./src/models/ImportJob.js";
 import { ImportJobItem as ImportJobItemModel } from "./src/models/ImportJobItem.js";
 import { FailedImportItem as FailedImportItemModel } from "./src/models/FailedImportItem.js";
 import { WorkEntry as WorkEntryModel } from "./src/models/WorkEntry.js";
 import { processImportJob, syncJobCounters } from "./src/workers/importProcessor.js";
+import { reportService } from "./src/services/reportService.js";
 
 export const DEFAULT_POLL_INTERVAL_MS = 3000;
 
@@ -238,6 +239,10 @@ export function createStandaloneWorker({
   models = getDefaultModels(),
   processJob = processImportJob,
   pollIntervalMs = parsePollInterval(process.env.WORKER_POLL_INTERVAL_MS),
+  syncViews = isTestRuntime()
+    ? null
+    : () => reportService.runAutomaticViewsSyncCycle({ ownerTag: `worker-${process.pid}` }),
+  viewsSyncIntervalMs = (env.viewsSync?.intervalMinutes ?? 7) * 60 * 1000,
   logger = console,
 } = {}) {
   let started = false;
@@ -245,6 +250,7 @@ export function createStandaloneWorker({
   let loopPromise = null;
   let sleepTimer = null;
   let sleepResolve = null;
+  let lastViewsSyncAt = 0;
 
   const shouldStop = () => stopping;
 
@@ -272,6 +278,16 @@ export function createStandaloneWorker({
           logger,
         });
         recover = false;
+
+        if (
+          !stopping &&
+          typeof syncViews === "function" &&
+          viewsSyncIntervalMs > 0 &&
+          Date.now() - lastViewsSyncAt >= viewsSyncIntervalMs
+        ) {
+          lastViewsSyncAt = Date.now();
+          await syncViews();
+        }
       } catch (err) {
         logger.error("[Worker] Poll cycle error:", err?.message || err);
       }

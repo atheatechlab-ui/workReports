@@ -1,4 +1,4 @@
-import { env } from "../config/env.js";
+import { env, isTestRuntime } from "../config/env.js";
 import { ImportJob } from "../models/ImportJob.js";
 import { ImportJobItem } from "../models/ImportJobItem.js";
 import { FailedImportItem } from "../models/FailedImportItem.js";
@@ -572,6 +572,28 @@ export async function processImportJob(jobId, options = {}) {
     console.log(
       `[ImportJob] job=${job._id} status=${finalized?.status} processed=${perfStats.processedItems}/${job.total} elapsedMs=${elapsedMs} itemsPerSec=${itemsPerSec} reconcileMs=${perfStats.reconcileMs} dbWriteMs=${perfStats.dbWriteMs} flushes=${perfStats.flushes} retries=${perfStats.retries} backoffMs=${perfStats.backoffMs} graphCalls=${perfStats.graphCalls} shortCircuits=${perfStats.graphShortCircuits} publicFallbacks=${perfStats.publicFallbacks} cacheHits=${perfStats.mediaCacheHits}`
     );
+  }
+  if (
+    !isTestRuntime() &&
+    finalized &&
+    ["completed", "completed_with_errors"].includes(finalized.status) &&
+    job.clientId &&
+    job.reportId
+  ) {
+    import("../services/reportService.js")
+      .then(({ reportService }) =>
+        reportService.runAutomaticViewsSyncCycle({
+          clientId: String(job.clientId),
+          reportId: String(job.reportId),
+          maxBatchesPerReport: 2,
+          ownerTag: `post-import-${job._id}`,
+        })
+      )
+      .catch((syncErr) => {
+        console.warn(
+          `[ImportJob] Post-import automatic views sync warning for report=${job.reportId}: ${syncErr?.message || syncErr}`
+        );
+      });
   }
   return finalized;
 }

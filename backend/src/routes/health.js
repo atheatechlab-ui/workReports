@@ -16,6 +16,10 @@ export function createHealthRouter() {
       worker: getImportWorkerStatus(),
       metaApiConfigured: metaApiService.isConfigured(),
       metaApiVersion: env.meta.apiVersion,
+      apifyConfigured: (env.apify?.tokens?.length || 0) > 0,
+      apifyTokensCount: env.apify?.tokens?.length || 0,
+      viewsSyncIntervalMinutes: env.viewsSync?.intervalMinutes ?? 7,
+      viewsStaleAfterHours: env.viewsSync?.staleAfterHours ?? 24,
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });

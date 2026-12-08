@@ -2,6 +2,16 @@ import mongoose from "mongoose";
 
 const reportSchema = new mongoose.Schema(
   {
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
+    createdByUid: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     clientId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Client",
@@ -62,6 +72,12 @@ const reportSchema = new mongoose.Schema(
       updatedAt: { type: Date, default: null },
       updatedBy: { type: String, trim: true, default: null },
     },
+    // Persistent atomic lock preventing overlapping automatic views-sync cycles
+    viewsSyncLock: {
+      lockedBy: { type: String, default: "" },
+      lockedAt: { type: Date, default: null },
+      expiresAt: { type: Date, default: null },
+    },
   },
   {
     timestamps: true,
@@ -70,6 +86,7 @@ const reportSchema = new mongoose.Schema(
 
 reportSchema.index({ clientId: 1, updatedAt: -1 });
 reportSchema.index({ clientId: 1, status: 1, updatedAt: -1 });
+reportSchema.index({ organizationId: 1, clientId: 1, updatedAt: -1 });
 
 export const Report =
   mongoose.models.Report || mongoose.model("Report", reportSchema);

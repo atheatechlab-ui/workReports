@@ -8,6 +8,11 @@ const clientPreviewTokenSchema = new mongoose.Schema(
       unique: true,
       index: true,
     },
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
     clientId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Client",

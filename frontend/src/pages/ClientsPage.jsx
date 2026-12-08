@@ -17,6 +17,7 @@ import { CreateClientModal } from "../components/CreateClientModal";
 import { StatCard } from "../components/StatCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../hooks/useToast";
+import { useAuth } from "../hooks/useAuth";
 import { formatMetric, getInitials } from "../utils/formatters";
 
 const ACCENT_RING = {
@@ -36,9 +37,18 @@ export function ClientsPage() {
   const [statusFilter, setStatusFilter] = useState("All");
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const { showToast } = useToast();
+  const { user } = useAuth();
 
   useEffect(() => {
+    if (!user?.uid) {
+      setClients([]);
+      setLoading(false);
+      return undefined;
+    }
     let active = true;
+    setClients([]);
+    setLoading(true);
+    setError("");
     clientsApi
       .list()
       .then((data) => {
@@ -48,7 +58,10 @@ export function ClientsPage() {
         }
       })
       .catch((err) => {
-        if (active) setError(err.message || "Failed to load clients.");
+        if (active) {
+          setClients([]);
+          setError(err.message || "Failed to load clients.");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -56,7 +69,7 @@ export function ClientsPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [user?.uid, user?.organizationId]);
 
   async function handleCreateClient(formValues) {
     const created = await clientsApi.create(formValues);
@@ -211,10 +224,14 @@ export function ClientsPage() {
           <div className="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center">
             <Building2 className="mx-auto h-10 w-10 text-slate-300" />
             <h3 className="mt-3 text-sm font-semibold text-slate-900">
-              No clients found
+              {clients.length === 0
+                ? "No clients in this organization yet"
+                : "No clients found"}
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Try adjusting your search filter or create a new client workspace.
+              {clients.length === 0
+                ? "This organization has no reports or client workspaces yet. Create your first client to get started."
+                : "Try adjusting your search filter or create a new client workspace."}
             </p>
             <button
               type="button"

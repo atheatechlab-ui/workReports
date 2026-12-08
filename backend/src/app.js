@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import express from "express";
 import cors from "cors";
 import { env } from "./config/env.js";
@@ -176,6 +177,75 @@ export function createApp(deps = {}) {
 
   // Protected internal WorkReports & administrative APIs (Firebase Bearer token required)
   const { requireAuth, requireSuperAdmin } = authMiddleware;
+  const configuredCronSecret =
+    deps.cronSecret !== undefined
+      ? String(deps.cronSecret || "")
+      : env.viewsSync?.cronSecret || "";
+
+  const requireCronOrSuperAdmin = (req, res, next) => {
+    const authHeader = String(req.headers?.authorization || "");
+    const bearerToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    if (
+      configuredCronSecret &&
+      bearerToken &&
+      bearerToken.length === configuredCronSecret.length &&
+      crypto.timingSafeEqual(
+        Buffer.from(bearerToken),
+        Buffer.from(configuredCronSecret)
+      )
+    ) {
+      return next();
+    }
+    return requireAuth(req, res, (authErr) => {
+      if (authErr) return next(authErr);
+      return requireSuperAdmin(req, res, next);
+    });
+  };
+
+  const handleCronViewsSync = async (req, res, next) => {
+    try {
+      const payload = { ...(req.query || {}), ...(req.body || {}) };
+      const summary = await reportService.runAutomaticViewsSyncCycle({
+        reportId: payload.reportId || null,
+        clientId: payload.clientId || null,
+        maxReports: Number.parseInt(payload.maxReports, 10) || 5,
+        batchSize: Number.parseInt(payload.batchSize, 10) || undefined,
+        maxBatchesPerReport:
+          Number.parseInt(payload.maxBatchesPerReport, 10) || undefined,
+        allowApifyFallback:
+          payload.allowApifyFallback === "false" ||
+          payload.allowApifyFallback === false
+            ? false
+            : undefined,
+      });
+      res.json({ success: true, ...summary });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  app.get("/api/cron/views-sync", requireCronOrSuperAdmin, handleCronViewsSync);
+  app.post("/api/cron/views-sync", requireCronOrSuperAdmin, handleCronViewsSync);
+  app.get(
+    "/api/cron/views-sync/diagnostics",
+    requireCronOrSuperAdmin,
+    async (req, res, next) => {
+      try {
+        const attemptMetaRefresh =
+          req.query?.attemptMetaRefresh === "true" ||
+          req.query?.attemptMetaRefresh === "1";
+        const diagnostics = await reportService.getViewsSyncDiagnostics({
+          attemptMetaRefresh,
+        });
+        res.json({ success: true, ...diagnostics });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   app.use("/api/auth", requireAuth, createAuthRouter({ UserModel: deps.UserModel }));
   app.use("/api/clients", requireAuth, createClientsRouter(reportService));
   app.use(

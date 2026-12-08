@@ -27,6 +27,14 @@ function parseNonNegativeInt(value, fallback) {
   return Number.isFinite(num) && num >= 0 ? num : fallback;
 }
 
+export function isTestRuntime() {
+  return (
+    process.env.NODE_ENV === "test" ||
+    process.execArgv.includes("--test") ||
+    Boolean(process.env.NODE_TEST_CONTEXT)
+  );
+}
+
 export const env = {
   nodeEnv: process.env.NODE_ENV || "development",
   port: parsePositiveInt(process.env.PORT, 5002),
@@ -79,6 +87,81 @@ export const env = {
     pageId: cleanSecret(process.env.META_PAGE_ID),
     instagramAccountId: cleanSecret(process.env.INSTAGRAM_ACCOUNT_ID),
     mockMode: process.env.META_MOCK_MODE === "true",
+  },
+
+  apify: {
+    tokens: (() => {
+      const primaryToken = cleanSecret(process.env.APIFY_TOKEN);
+      const secondaryEnvName = process.env.APIFY_TOKEN_2
+        ? "APIFY_TOKEN_2"
+        : process.env.APIFY_TOKEN2
+          ? "APIFY_TOKEN2"
+          : process.env.APIFY_TOKEN1
+            ? "APIFY_TOKEN1"
+            : "APIFY_TOKEN_2";
+      const secondaryToken = cleanSecret(
+        process.env.APIFY_TOKEN_2 ||
+          process.env.APIFY_TOKEN2 ||
+          process.env.APIFY_TOKEN1
+      );
+      const entries = [];
+      if (primaryToken) {
+        entries.push({
+          label: "primary",
+          envName: "APIFY_TOKEN",
+          token: primaryToken,
+        });
+      }
+      if (secondaryToken && secondaryToken !== primaryToken) {
+        entries.push({
+          label: primaryToken ? "secondary" : "primary",
+          envName: secondaryEnvName,
+          token: secondaryToken,
+        });
+      }
+      return entries;
+    })(),
+    actorId:
+      cleanSecret(process.env.APIFY_ACTOR_ID) ||
+      "patient_discovery~instagram-reel-analytics-by-url",
+    minRemainingUsd: (() => {
+      const parsed = Number.parseFloat(process.env.APIFY_MIN_REMAINING_USD || "0.15");
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0.15;
+    })(),
+    exhaustedCooldownMinutes: parsePositiveInt(
+      process.env.APIFY_EXHAUSTED_COOLDOWN_MINUTES,
+      30
+    ),
+    invalidCooldownMinutes: parsePositiveInt(
+      process.env.APIFY_INVALID_COOLDOWN_MINUTES,
+      60
+    ),
+    maxBatchSize: Math.min(
+      25,
+      parsePositiveInt(process.env.APIFY_BATCH_SIZE, 15)
+    ),
+  },
+
+  viewsSync: {
+    intervalMinutes: parseNonNegativeInt(
+      process.env.SOCIAL_SYNC_INTERVAL_MINUTES,
+      7
+    ),
+    staleAfterHours: parsePositiveInt(process.env.VIEWS_STALE_AFTER_HOURS, 24),
+    attemptCooldownMinutes: parsePositiveInt(
+      process.env.VIEWS_ATTEMPT_COOLDOWN_MINUTES,
+      60
+    ),
+    batchSize: Math.min(
+      50,
+      parsePositiveInt(process.env.VIEWS_SYNC_BATCH_SIZE, 20)
+    ),
+    maxBatchesPerCycle: parsePositiveInt(
+      process.env.VIEWS_SYNC_MAX_BATCHES_PER_CYCLE,
+      3
+    ),
+    enableApifyFallback: process.env.ENABLE_APIFY_FALLBACK !== "false",
+    cronSecret: cleanSecret(process.env.CRON_SECRET),
   },
 
   previewTokenSecret: cleanSecret(process.env.PREVIEW_TOKEN_SECRET),
