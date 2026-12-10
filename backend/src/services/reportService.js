@@ -363,7 +363,7 @@ async function aggregateEntryStats(EntryModel, matchFilter) {
 }
 
 export function resolveViewsContentId(entry = {}) {
-  const url = entry.normalizedUrl || entry.postUrl || "";
+  const url = entry.canonicalUrl || entry.normalizedUrl || entry.postUrl || "";
   if (entry.platform === "Instagram") {
     return extractInstagramShortcode(url) || entry.pagePostId || String(entry._id || "");
   }
@@ -547,6 +547,7 @@ export function createReportService(models = {}) {
       }
 
       const normalizedUrl =
+        existing.canonicalUrl ||
         existing.normalizedUrl ||
         normalizeSocialUrl(existing.postUrl).normalizedUrl ||
         existing.postUrl;
@@ -767,6 +768,9 @@ export function createReportService(models = {}) {
         { _id: existing._id, clientId: existing.clientId, reportId: existing.reportId },
         {
           $set: {
+            ...(fetched.canonicalUrl && !existing.canonicalUrl
+              ? { canonicalUrl: fetched.canonicalUrl }
+              : {}),
             views: nextViews,
             dataSource: effectiveDataSource,
             metricStatus: nextMetricStatus,

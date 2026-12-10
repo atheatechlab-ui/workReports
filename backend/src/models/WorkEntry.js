@@ -69,6 +69,11 @@ const workEntrySchema = new mongoose.Schema(
       required: [true, "normalizedUrl is required"],
       trim: true,
     },
+    canonicalUrl: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     platform: {
       type: String,
       enum: ["Instagram", "Facebook", "Other"],
@@ -207,6 +212,7 @@ const workEntrySchema = new mongoose.Schema(
 
 // Prevent duplicate URLs within the same report
 workEntrySchema.index({ reportId: 1, normalizedUrl: 1 }, { unique: true });
+workEntrySchema.index({ reportId: 1, canonicalUrl: 1 });
 // Efficient client/report isolated filtering & newest-date-first grouping
 workEntrySchema.index({ clientId: 1, reportId: 1, date: -1, createdAt: -1 });
 workEntrySchema.index({ reportId: 1, category: 1, date: -1, createdAt: -1 });

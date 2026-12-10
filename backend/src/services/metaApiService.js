@@ -1,7 +1,11 @@
 import { createHash } from "crypto";
 import axios from "axios";
 import { env, isTestRuntime } from "../config/env.js";
-import { extractInstagramShortcode } from "../utils/urlNormalizer.js";
+import {
+  extractInstagramShortcode,
+  isInstagramShareUrl,
+  normalizeSocialUrl,
+} from "../utils/urlNormalizer.js";
 import { computeMetaUsageCooldownMs, sleep } from "../utils/rateLimiter.js";
 import {
   InstagramGridService,
@@ -564,6 +568,7 @@ export class MetaApiService {
     this.fbFeedIndexCache = new Map();
     this.pendingFbFeedFetches = new Map();
     this.inFlightApifyBatches = new Map();
+    this.shareUrlCache = new Map();
     this.instagramGridService =
       options.instagramGridService ||
       new InstagramGridService({
@@ -582,6 +587,7 @@ export class MetaApiService {
     this.fbFeedIndexCache.clear();
     this.pendingFbFeedFetches.clear();
     this.inFlightApifyBatches.clear();
+    this.shareUrlCache.clear();
     this.apifyManager.clearHealthState();
   }
 
@@ -734,6 +740,20 @@ export class MetaApiService {
       });
     }
 
+    let effectiveNormalizedUrl = normalizedUrl;
+    let effectiveCategory = inferredCategory;
+    let effectivePostId = pagePostId;
+    let resolvedCanonicalUrl = "";
+    let shareResolution = null;
+
+    if (platform === "Instagram" && isInstagramShareUrl(normalizedUrl)) {
+      shareResolution = await this.resolveInstagramShareUrl(normalizedUrl);
+      effectiveNormalizedUrl = shareResolution.canonicalUrl;
+      effectiveCategory = shareResolution.inferredCategory || inferredCategory;
+      effectivePostId = shareResolution.shortcode || pagePostId;
+      resolvedCanonicalUrl = shareResolution.canonicalUrl;
+    }
+
     const token = this.getAccessToken();
     const tokenKey = token ? hashTokenKey(token) : "";
     let graphError = null;
@@ -752,14 +772,17 @@ export class MetaApiService {
       } else {
         try {
           if (platform === "Instagram") {
-            return await this.fetchInstagramGraphMetrics({
-              normalizedUrl,
-              inferredCategory,
+            const graphRes = await this.fetchInstagramGraphMetrics({
+              normalizedUrl: effectiveNormalizedUrl,
+              inferredCategory: effectiveCategory,
               pageName,
-              pagePostId,
+              pagePostId: effectivePostId,
               token,
               stats,
             });
+            return resolvedCanonicalUrl
+              ? { ...graphRes, canonicalUrl: resolvedCanonicalUrl }
+              : graphRes;
           }
           if (platform === "Facebook") {
             return await this.fetchFacebookGraphMetrics({
@@ -807,10 +830,10 @@ export class MetaApiService {
       let publicError = null;
       try {
         publicResult = await this.fetchInstagramPublic({
-          postUrl: normalizedUrl,
-          inferredCategory,
+          postUrl: effectiveNormalizedUrl,
+          inferredCategory: effectiveCategory,
           pageName,
-          pagePostId,
+          pagePostId: effectivePostId,
           graphError,
           skipOptionalMetadata,
         });
@@ -818,9 +841,59 @@ export class MetaApiService {
         publicError = err;
       }
 
+      if (!publicResult && shareResolution?.apifyMetrics) {
+        publicResult = {
+          ...shareResolution.apifyMetrics,
+          ...(resolvedCanonicalUrl ? { canonicalUrl: resolvedCanonicalUrl } : {}),
+        };
+        publicError = null;
+      } else if (publicResult && shareResolution?.apifyMetrics) {
+        const apifyFallback = shareResolution.apifyMetrics;
+        const mergedViews =
+          typeof publicResult.views === "number"
+            ? publicResult.views
+            : apifyFallback.views;
+        const mergedLikes =
+          typeof publicResult.likes === "number"
+            ? publicResult.likes
+            : apifyFallback.likes;
+        const mergedComments =
+          typeof publicResult.comments === "number"
+            ? publicResult.comments
+            : apifyFallback.comments;
+        publicResult = {
+          ...publicResult,
+          caption: publicResult.caption || apifyFallback.caption || "",
+          thumbnail: publicResult.thumbnail || apifyFallback.thumbnail || "",
+          page:
+            publicResult.page && publicResult.page !== "@instagram"
+              ? publicResult.page
+              : apifyFallback.page || publicResult.page,
+          views: mergedViews,
+          likes: mergedLikes,
+          comments: mergedComments,
+          metricDetails: {
+            ...(publicResult.metricDetails || {}),
+            ...(typeof publicResult.views !== "number" &&
+            typeof apifyFallback.views === "number"
+              ? { views: apifyFallback.metricDetails.views }
+              : {}),
+            ...(typeof publicResult.likes !== "number" &&
+            typeof apifyFallback.likes === "number"
+              ? { likes: apifyFallback.metricDetails.likes }
+              : {}),
+            ...(typeof publicResult.comments !== "number" &&
+            typeof apifyFallback.comments === "number"
+              ? { comments: apifyFallback.metricDetails.comments }
+              : {}),
+          },
+          ...(resolvedCanonicalUrl ? { canonicalUrl: resolvedCanonicalUrl } : {}),
+        };
+      }
+
       const isLikelyReel =
-        (publicResult?.category || inferredCategory) === "Reel" ||
-        /\/reel\//i.test(normalizedUrl);
+        (publicResult?.category || effectiveCategory) === "Reel" ||
+        /\/reel\//i.test(effectiveNormalizedUrl);
       const needsApifyViews =
         allowApifyFallback &&
         isLikelyReel &&
@@ -830,13 +903,13 @@ export class MetaApiService {
 
       if (needsApifyViews) {
         const shortcode =
-          extractInstagramShortcode(normalizedUrl) ||
+          extractInstagramShortcode(effectiveNormalizedUrl) ||
           publicResult?.pagePostId ||
-          pagePostId ||
+          effectivePostId ||
           "";
         if (shortcode) {
           const apifyLookup = await this.fetchInstagramReelsViaApify([
-            { shortcode, postUrl: normalizedUrl },
+            { shortcode, postUrl: effectiveNormalizedUrl },
           ]);
           const matched = apifyLookup.resultsByShortcode.get(shortcode);
           if (matched && typeof matched.views === "number") {
@@ -845,6 +918,7 @@ export class MetaApiService {
               const prevDetails = publicResult.metricDetails || {};
               return {
                 ...publicResult,
+                ...(resolvedCanonicalUrl ? { canonicalUrl: resolvedCanonicalUrl } : {}),
                 views: matched.views,
                 dataSource: matched.source,
                 metricStatus:
@@ -870,6 +944,7 @@ export class MetaApiService {
               thumbnail: "",
               category: "Reel",
               pagePostId: shortcode,
+              ...(resolvedCanonicalUrl ? { canonicalUrl: resolvedCanonicalUrl } : {}),
               page: pageName || "@instagram",
               views: matched.views,
               likes: null,
@@ -920,6 +995,9 @@ export class MetaApiService {
 
       if (publicError) {
         throw publicError;
+      }
+      if (publicResult && resolvedCanonicalUrl) {
+        return { ...publicResult, canonicalUrl: resolvedCanonicalUrl };
       }
       return publicResult;
     }
@@ -1915,6 +1993,340 @@ export class MetaApiService {
   }
 
   /**
+   * Resolves an Instagram /share/{code} (or /share/reel/{code}, /share/p/{code}) URL
+   * to its canonical Instagram post/reel URL and real shortcode via:
+   * 1. HTTP redirect & OpenGraph/canonical HTML resolution (`facebookexternalhit/1.1` UA)
+   * 2. Existing Apify Actor fallback with primary->secondary token rotation
+   *
+   * Never assumes the share code equals the real shortcode and never classifies
+   * network errors, HTTP 429 rate limits, or login restrictions as INVALID_INSTAGRAM_URL.
+   */
+  async resolveInstagramShareUrl(shareUrl, options = {}) {
+    const cached = this.shareUrlCache.get(shareUrl);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+
+    const tryNormalizeCanonical = (candidateUrl = "") => {
+      if (!candidateUrl || typeof candidateUrl !== "string") return null;
+      const trimmed = candidateUrl.trim();
+      if (!trimmed || isInstagramShareUrl(trimmed)) return null;
+      const shortcode = extractInstagramShortcode(trimmed);
+      if (!shortcode) return null;
+      const norm = normalizeSocialUrl(trimmed);
+      const canonicalUrl = norm.isValid
+        ? norm.normalizedUrl
+        : `https://instagram.com/${/\/reel/i.test(trimmed) ? "reel" : "p"}/${shortcode}/`;
+      const inferredCategory =
+        /\/reel/i.test(canonicalUrl) || /\/tv\//i.test(canonicalUrl)
+          ? "Reel"
+          : "Static Post";
+      return { canonicalUrl, shortcode, inferredCategory };
+    };
+
+    let rateLimited = false;
+    let loginRestricted = false;
+    let notFoundConfirmed = false;
+    let temporaryFailure = false;
+    let failureDetail = "";
+
+    // Step 1: Direct HTTP redirect & canonical meta resolution
+    try {
+      const res = await this.publicHttp.get(shareUrl, {
+        maxRedirects: 6,
+        timeout: 10000,
+        validateStatus: (status) => status >= 200 && status < 400,
+        headers: {
+          "User-Agent":
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+      });
+
+      const finalUrl = res?.request?.res?.responseUrl || res?.config?.url || "";
+      const locationHeader = res?.headers?.location || "";
+      const html = String(res?.data || "");
+      const ogUrl = extractMetaTagContent(html, ["og:url"]);
+      const canonicalTag =
+        html.match(
+          /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i
+        )?.[1] ||
+        html.match(
+          /<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i
+        )?.[1] ||
+        "";
+      const jsonCanonicalMatch = html.match(
+        /(?:\\*"|")(?:canonical_url|permalink)(?:\\*"|")\s*:\s*(?:\\*"|")(https?:[^"\\]+)(?:\\*"|")/i
+      )?.[1];
+
+      const candidates = [
+        finalUrl,
+        locationHeader,
+        ogUrl,
+        canonicalTag,
+        jsonCanonicalMatch ? decodeJsonStringLiteral(jsonCanonicalMatch) : "",
+      ].filter(Boolean);
+
+      for (const candidate of candidates) {
+        const resolved = tryNormalizeCanonical(candidate);
+        if (resolved) {
+          const out = {
+            resolved: true,
+            ...resolved,
+            source: "redirect_resolution",
+          };
+          setBoundedCache(
+            this.shareUrlCache,
+            shareUrl,
+            { value: out, expiresAt: Date.now() + this.mediaCacheTtlMs },
+            200
+          );
+          return out;
+        }
+      }
+
+      const lowerHtml = html.toLowerCase();
+      if (
+        /\/accounts\/login/i.test(finalUrl) ||
+        /\/accounts\/login/i.test(locationHeader) ||
+        lowerHtml.includes("login_required") ||
+        lowerHtml.includes('action="/accounts/login/"')
+      ) {
+        loginRestricted = true;
+        failureDetail = "Instagram share link redirected to a login wall.";
+      } else if (
+        /sorry,\s*this page isn't available|the link you followed may be broken/i.test(
+          lowerHtml
+        )
+      ) {
+        notFoundConfirmed = true;
+        failureDetail = "Instagram confirmed shared post is no longer available.";
+      } else {
+        temporaryFailure = true;
+        failureDetail =
+          "Instagram share link did not expose a canonical post/reel URL directly.";
+      }
+    } catch (err) {
+      const status = err?.response?.status;
+      if (status === 429) {
+        rateLimited = true;
+        failureDetail = "Instagram rate-limited share URL redirect resolution (HTTP 429).";
+      } else if (status === 404) {
+        notFoundConfirmed = true;
+        failureDetail = "Instagram returned HTTP 404 for share URL.";
+      } else if (status === 401 || status === 403) {
+        loginRestricted = true;
+        failureDetail = `Instagram restricted share URL resolution (HTTP ${status}).`;
+      } else {
+        const classified = classifyAxiosOrMetaError(err);
+        if (classified.code === "RATE_LIMITED") {
+          rateLimited = true;
+        } else {
+          temporaryFailure = true;
+        }
+        failureDetail = classified.message || err?.message || "Network error during share resolution.";
+      }
+    }
+
+    // Step 2: Check existing Apify Actor fallback with configured primary->secondary token rotation
+    if (options.allowApifyFallback !== false) {
+      try {
+        const batchRun = await this.apifyManager.runActorBatch({
+          actorId:
+            env.apify?.actorId ||
+            "patient_discovery~instagram-reel-analytics-by-url",
+          input: { urls: [shareUrl] },
+          pollIntervalMs: options.pollIntervalMs ?? 2500,
+          timeoutMs: options.timeoutMs ?? 120000,
+        });
+
+        const record =
+          Array.isArray(batchRun?.items) && batchRun.items.length > 0
+            ? batchRun.items[0]
+            : null;
+        if (record) {
+          const recordUrl = String(record.url || record.permalink || "").trim();
+          const recordShortcode = String(
+            record.code ||
+              record.shortCode ||
+              extractInstagramShortcode(recordUrl) ||
+              ""
+          ).trim();
+          const metricsObj = record.metrics || {};
+          const rawPlay =
+            typeof metricsObj.ig_play_count === "number"
+              ? metricsObj.ig_play_count
+              : typeof metricsObj.play_count === "number"
+                ? metricsObj.play_count
+                : typeof record.ig_play_count === "number"
+                  ? record.ig_play_count
+                  : typeof record.play_count === "number"
+                    ? record.play_count
+                    : null;
+
+          const inferredReel =
+            /\/reel/i.test(recordUrl) ||
+            /\/reel/i.test(shareUrl) ||
+            String(record.product_type || "").toLowerCase() === "clips" ||
+            String(record.media_type || "").toLowerCase() === "video" ||
+            (typeof rawPlay === "number" && Number.isFinite(rawPlay));
+
+          const resolvedFromUrl = tryNormalizeCanonical(recordUrl);
+          const resolvedShortcode =
+            resolvedFromUrl?.shortcode || recordShortcode || "";
+
+          if (resolvedShortcode) {
+            const canonicalUrl =
+              resolvedFromUrl?.canonicalUrl ||
+              `https://instagram.com/${inferredReel ? "reel" : "p"}/${resolvedShortcode}/`;
+            const category =
+              resolvedFromUrl?.inferredCategory ||
+              (inferredReel ? "Reel" : "Static Post");
+
+            const rawLikes =
+              typeof metricsObj.like_count === "number"
+                ? metricsObj.like_count
+                : typeof record.like_count === "number"
+                  ? record.like_count
+                  : typeof record.likesCount === "number"
+                    ? record.likesCount
+                    : null;
+            const rawComments =
+              typeof metricsObj.comment_count === "number"
+                ? metricsObj.comment_count
+                : typeof record.comment_count === "number"
+                  ? record.comment_count
+                  : typeof record.commentsCount === "number"
+                    ? record.commentsCount
+                    : null;
+            const likesVal =
+              typeof rawLikes === "number" && Number.isFinite(rawLikes)
+                ? Math.trunc(rawLikes)
+                : null;
+            const commentsVal =
+              typeof rawComments === "number" && Number.isFinite(rawComments)
+                ? Math.trunc(rawComments)
+                : null;
+            const viewsVal =
+              inferredReel && typeof rawPlay === "number" && Number.isFinite(rawPlay)
+                ? Math.trunc(rawPlay)
+                : null;
+
+            const caption = String(record.caption || "").trim();
+            const username = String(
+              record.user?.username || record.ownerUsername || ""
+            ).trim();
+            const page = username ? `@${username}` : "@instagram";
+            const thumbnail = sanitizeThumbnailUrl(
+              record.display_url || record.thumbnail_url || ""
+            );
+            const now = new Date();
+
+            const out = {
+              resolved: true,
+              canonicalUrl,
+              shortcode: resolvedShortcode,
+              inferredCategory: category,
+              source: "apify_share_fallback",
+              tokenLabel: batchRun.tokenLabel || "primary",
+              apifyMetrics: {
+                deliverable:
+                  caption.split("\n")[0].slice(0, 120) ||
+                  `Instagram ${category} (${resolvedShortcode})`,
+                caption,
+                thumbnail,
+                category,
+                pagePostId: resolvedShortcode,
+                canonicalUrl,
+                page,
+                views: viewsVal,
+                likes: likesVal,
+                shares: null,
+                comments: commentsVal,
+                metricStatus:
+                  likesVal !== null &&
+                  commentsVal !== null &&
+                  (!inferredReel || viewsVal !== null)
+                    ? "verified"
+                    : "partial",
+                metricDetails: {
+                  views: {
+                    status: inferredReel
+                      ? viewsVal !== null
+                        ? "verified"
+                        : "unavailable"
+                      : "not_applicable",
+                    reason: inferredReel
+                      ? viewsVal !== null
+                        ? ""
+                        : "Video view count unavailable via Apify."
+                      : "Views are not provided by the platform for static Instagram posts.",
+                  },
+                  likes: {
+                    status: likesVal !== null ? "verified" : "unavailable",
+                    reason: likesVal !== null ? "" : "Like count unavailable.",
+                  },
+                  shares: {
+                    status: "unavailable",
+                    reason: "Instagram does not expose share counts.",
+                  },
+                  comments: {
+                    status: commentsVal !== null ? "verified" : "unavailable",
+                    reason: commentsVal !== null ? "" : "Comment count unavailable.",
+                  },
+                },
+                dataSource: "Apify Share URL Fallback",
+                fetchedAt: now,
+                lastUpdatedAt: now,
+              },
+            };
+            setBoundedCache(
+              this.shareUrlCache,
+              shareUrl,
+              { value: out, expiresAt: Date.now() + this.mediaCacheTtlMs },
+              200
+            );
+            return out;
+          }
+        }
+      } catch (apifyErr) {
+        if (apifyErr?.code !== "APIFY_DISABLED_IN_TEST") {
+          const safeApifyMsg = this.apifyManager.sanitize(
+            apifyErr?.message || "Apify fallback failed."
+          );
+          failureDetail = `${failureDetail} (Apify fallback: ${safeApifyMsg})`.trim();
+        }
+      }
+    }
+
+    // Step 3: Classify failure honestly without ever falsely emitting INVALID_INSTAGRAM_URL
+    if (rateLimited) {
+      throw new MetaFetchError(
+        failureDetail || "Instagram rate-limited share URL resolution.",
+        { code: "RATE_LIMITED", retryable: true }
+      );
+    }
+    if (loginRestricted) {
+      throw new MetaFetchError(
+        failureDetail || "Instagram share URL requires authentication/login to resolve.",
+        { code: "IG_SHARE_LOGIN_REQUIRED", retryable: true }
+      );
+    }
+    if (notFoundConfirmed && !temporaryFailure) {
+      throw new MetaFetchError(
+        failureDetail || "Instagram shared post is private or no longer available.",
+        { code: "IG_POST_UNAVAILABLE", retryable: false }
+      );
+    }
+    throw new MetaFetchError(
+      failureDetail || "Could not temporarily resolve Instagram share URL.",
+      { code: "IG_SHARE_RESOLUTION_FAILED", retryable: true }
+    );
+  }
+
+  /**
    * Workforce-compatible Instagram public embed/OpenGraph fallback via Axios.
    */
   async fetchInstagramPublic({
@@ -2236,7 +2648,16 @@ export class MetaApiService {
     if (!postUrl || typeof postUrl !== "string") return "";
 
     if (/instagram\.com|instagr\.am/i.test(postUrl)) {
-      const shortcode = extractInstagramShortcode(postUrl);
+      let targetUrl = postUrl;
+      if (isInstagramShareUrl(targetUrl)) {
+        try {
+          const resolved = await this.resolveInstagramShareUrl(targetUrl);
+          targetUrl = resolved.canonicalUrl || targetUrl;
+        } catch {
+          return "";
+        }
+      }
+      const shortcode = extractInstagramShortcode(targetUrl);
       if (!shortcode) return "";
       const isReel = /\/reels?\//i.test(postUrl);
 

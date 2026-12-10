@@ -30,8 +30,45 @@ const IGNORE_HANDLE_SEGMENTS = new Set([
   "permalink.php",
 ]);
 
+export function extractInstagramShareCode(url) {
+  if (!url || typeof url !== "string") return null;
+  try {
+    const parsed = new URL(url.startsWith("http") ? url : `https://${url}`);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "instagram.com" && !host.endsWith(".instagram.com") && host !== "instagr.am") {
+      return null;
+    }
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length < 2 || parts[0].toLowerCase() !== "share") {
+      return null;
+    }
+    const second = parts[1];
+    const lowerSecond = second.toLowerCase();
+    if (lowerSecond === "reel" || lowerSecond === "reels" || lowerSecond === "p") {
+      const code = parts[2] || "";
+      if (!code) return null;
+      return {
+        shareCode: code,
+        hintedCategory: lowerSecond === "p" ? "Static Post" : "Reel",
+      };
+    }
+    if (!second) return null;
+    return {
+      shareCode: second,
+      hintedCategory: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isInstagramShareUrl(url) {
+  return Boolean(extractInstagramShareCode(url));
+}
+
 export function extractInstagramShortcode(url) {
   if (!url || typeof url !== "string") return null;
+  if (isInstagramShareUrl(url)) return null;
   try {
     const parsed = new URL(url.startsWith("http") ? url : `https://${url}`);
     const parts = parsed.pathname.split("/").filter(Boolean);
@@ -156,9 +193,29 @@ export function normalizeSocialUrl(inputUrl) {
 
   const pathLower = path.toLowerCase();
   let inferredCategory = "Static Post";
+  let shareInfo = null;
 
   if (platform === "Instagram") {
-    if (
+    shareInfo = extractInstagramShareCode(parsedUrl.toString());
+    const shortcode = extractInstagramShortcode(parsedUrl.toString());
+    const hasEmptyMarker =
+      /^\/(?:[^/]+\/)?(?:p|reel|reels|tv|share)\/?$/i.test(pathLower) ||
+      /^\/share\/(?:p|reel|reels)\/?$/i.test(pathLower);
+
+    if (!shareInfo && !shortcode) {
+      return {
+        isValid: false,
+        originalUrl: raw,
+        errorCode: "INVALID_INSTAGRAM_URL",
+        error: hasEmptyMarker
+          ? "Instagram URL is missing a valid post, reel, or share code."
+          : "Invalid Instagram post URL format. Supported formats: /p/, /reel/, /reels/, /tv/, or /share/.",
+      };
+    }
+
+    if (shareInfo) {
+      inferredCategory = shareInfo.hintedCategory || "Reel";
+    } else if (
       pathLower.includes("/reel/") ||
       pathLower.includes("/reels/") ||
       pathLower.includes("/tv/")
@@ -205,6 +262,8 @@ export function normalizeSocialUrl(inputUrl) {
     normalizedUrl,
     platform,
     inferredCategory,
+    isShareUrl: Boolean(shareInfo),
+    shareCode: shareInfo?.shareCode || "",
     pageName,
     pageUrl,
     pagePostId: extractPagePostId(normalizedUrl, platform),

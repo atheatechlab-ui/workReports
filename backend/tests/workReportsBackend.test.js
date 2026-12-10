@@ -23,7 +23,12 @@ import {
   sanitizeApifyText,
 } from "../src/services/apifyTokenManager.js";
 import { parseSpreadsheetBuffer } from "../src/utils/fileParser.js";
-import { normalizeSocialUrl } from "../src/utils/urlNormalizer.js";
+import {
+  extractInstagramShareCode,
+  extractInstagramShortcode,
+  isInstagramShareUrl,
+  normalizeSocialUrl,
+} from "../src/utils/urlNormalizer.js";
 
 /**
  * Lightweight in-memory Mongoose-compatible collection wrapper so tests
@@ -5773,5 +5778,290 @@ test("Apify multi-token rotation handles 403 platform-feature-disabled, 401 inva
   assert.equal(redacted.includes("apify_api_SECRET_PRIMARY_111"), false);
   assert.equal(redacted.includes("xyz123"), false);
 });
+
+test("Instagram /share/ URLs normalize, resolve canonical URLs via redirect or Apify token fallback, enter queue & worker, preserve original URL, and classify temporary errors without INVALID_INSTAGRAM_URL", async () => {
+  // 1) URL normalization checks across share, standard /p/, /reel/, /tv/, Facebook, and invalid paths
+  const shareNorm = normalizeSocialUrl("https://www.instagram.com/share/BAWDI_9n9I?utm_source=ig_web_copy_link");
+  assert.equal(shareNorm.isValid, true);
+  assert.equal(shareNorm.platform, "Instagram");
+  assert.equal(shareNorm.normalizedUrl, "https://instagram.com/share/BAWDI_9n9I/");
+  assert.equal(shareNorm.isShareUrl, true);
+  assert.equal(shareNorm.shareCode, "BAWDI_9n9I");
+  assert.equal(shareNorm.pagePostId, "", "Must never assume share code equals post shortcode");
+  assert.equal(extractInstagramShortcode("https://www.instagram.com/share/BAWDI_9n9I"), null);
+  assert.equal(isInstagramShareUrl("https://www.instagram.com/share/BAWDI_9n9I"), true);
+  assert.deepEqual(extractInstagramShareCode("https://www.instagram.com/share/reel/AbCd123/"), {
+    shareCode: "AbCd123",
+    hintedCategory: "Reel",
+  });
+
+  const stdPostNorm = normalizeSocialUrl("https://www.instagram.com/p/StdPost3/");
+  assert.equal(stdPostNorm.isValid, true);
+  assert.equal(stdPostNorm.isShareUrl, false);
+  assert.equal(stdPostNorm.pagePostId, "StdPost3");
+
+  const stdReelNorm = normalizeSocialUrl("https://www.instagram.com/reel/StdReel4/");
+  assert.equal(stdReelNorm.isValid, true);
+  assert.equal(stdReelNorm.inferredCategory, "Reel");
+  assert.equal(stdReelNorm.pagePostId, "StdReel4");
+
+  const emptyShareInvalid = normalizeSocialUrl("https://www.instagram.com/share/");
+  assert.equal(emptyShareInvalid.isValid, false);
+  assert.equal(emptyShareInvalid.errorCode, "INVALID_INSTAGRAM_URL");
+
+  const exploreInvalid = normalizeSocialUrl("https://www.instagram.com/explore/");
+  assert.equal(exploreInvalid.isValid, false);
+  assert.equal(exploreInvalid.errorCode, "INVALID_INSTAGRAM_URL");
+
+  const fbPreserved = normalizeSocialUrl("https://www.facebook.com/share/r/FbReelShare1/");
+  assert.equal(fbPreserved.isValid, true);
+  assert.equal(fbPreserved.platform, "Facebook");
+  assert.equal(fbPreserved.inferredCategory, "Reel");
+
+  // 2) End-to-end submitImport queue + worker processing with MetaApiService & Apify token rotation
+  let apifyPrimaryFailedOnDisabled = false;
+  let allowShareApify = true;
+
+  const mockApifyHttp = {
+    async get(url, config = {}) {
+      const tok = config?.params?.token;
+      if (url === "/users/me") {
+        return { data: { data: { id: tok === "prim_tok" ? "u_prim" : "u_sec" } } };
+      }
+      if (url === "/users/me/limits") {
+        return {
+          data: {
+            data: {
+              limits: { maxMonthlyUsageUsd: 5 },
+              current: { monthlyUsageUsd: allowShareApify ? 0.5 : 4.99 },
+            },
+          },
+        };
+      }
+      if (url === "/datasets/ds_share_reel/items") {
+        return {
+          data: [
+            {
+              code: "RealReelShort2",
+              url: "https://www.instagram.com/reel/RealReelShort2/",
+              product_type: "clips",
+              caption: "Resolved Reel via Apify",
+              user: { username: "apifycreator" },
+              metrics: { ig_play_count: 74200, like_count: 900, comment_count: 44 },
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected Apify GET ${url}`);
+    },
+    async post(url, body, config = {}) {
+      const tok = config?.params?.token;
+      if (tok === "prim_tok") {
+        apifyPrimaryFailedOnDisabled = true;
+        const err = new Error("Forbidden platform feature");
+        err.response = {
+          status: 403,
+          data: { error: { type: "platform-feature-disabled", message: "Feature disabled on primary" } },
+        };
+        throw err;
+      }
+      if (body?.urls?.[0]?.includes("REEL_SHARE_2")) {
+        return {
+          data: { data: { id: "run_share_reel", status: "SUCCEEDED", defaultDatasetId: "ds_share_reel" } },
+        };
+      }
+      return {
+        data: { data: { id: "run_share_empty", status: "SUCCEEDED", defaultDatasetId: "ds_empty" } },
+      };
+    },
+  };
+
+  const mockPublicHttp = {
+    async get(url) {
+      if (url.includes("/share/BAWDI_9n9I")) {
+        return {
+          status: 200,
+          request: { res: { responseUrl: "https://www.instagram.com/p/DgohpEfIrdn/" } },
+          headers: {},
+          data: `<html><head>
+            <link rel="canonical" href="https://www.instagram.com/p/DgohpEfIrdn/" />
+            <meta property="og:url" content="https://www.instagram.com/p/DgohpEfIrdn/" />
+          </head></html>`,
+        };
+      }
+      if (url.includes("/p/DgohpEfIrdn/")) {
+        return {
+          status: 200,
+          data: `<html><head>
+            <meta property="og:title" content="The CSR Journal on Instagram: &quot;Windows XP Bliss&quot;" />
+            <meta property="og:description" content="2,549 likes, 212 comments - thecsrjournal on December 6, 2026: &quot;Iconic wallpaper&quot;" />
+          </head></html>`,
+        };
+      }
+      if (url.includes("/share/REEL_SHARE_2")) {
+        const err = new Error("HTTP 403");
+        err.response = { status: 403 };
+        throw err;
+      }
+      if (url.includes("/reel/RealReelShort2/")) {
+        // Trigger partial/unavailable public HTML so merged Apify fallback supplies complete Reel metrics cleanly
+        return { status: 200, data: "<html><title>Instagram</title></html>" };
+      }
+      if (url.includes("/p/StdPost3/")) {
+        return {
+          status: 200,
+          data: `<html><head><meta property="og:description" content="120 likes, 8 comments - stduser on Dec 1, 2026: &quot;Hello&quot;" /></head></html>`,
+        };
+      }
+      if (url.includes("/reel/StdReel4/")) {
+        return {
+          status: 200,
+          data: `<html><head><meta property="og:description" content="500 likes, 25 comments - reelcreator on Dec 2, 2026: &quot;Reel caption&quot;" /></head></html>`,
+        };
+      }
+      if (url.includes("/reelcreator/reels/")) {
+        return {
+          status: 200,
+          data: `<html><script type="application/json">{"require":[["x",[{"code":"StdReel4","play_count":12800}]]]}</script></html>`,
+        };
+      }
+      if (url.includes("/share/TEMP_BLOCKED_5")) {
+        const err = new Error("HTTP 429");
+        err.response = { status: 429 };
+        throw err;
+      }
+      if (url.includes("/share/LOGIN_WALL_6")) {
+        return {
+          status: 200,
+          request: { res: { responseUrl: "https://www.instagram.com/accounts/login/" } },
+          data: "<html><form action=\"/accounts/login/\"></form></html>",
+        };
+      }
+      return { status: 404, data: "" };
+    },
+  };
+
+  const realShareMeta = new MetaApiService({
+    publicHttpClient: mockPublicHttp,
+    apifyHttpClient: mockApifyHttp,
+    apifyTokens: [
+      { label: "primary", envName: "APIFY_TOKEN", token: "prim_tok" },
+      { label: "secondary", envName: "APIFY_TOKEN_2", token: "sec_tok" },
+    ],
+  });
+  // Disable Meta Graph API so this exercises live share redirect + public/Apify path cleanly
+  realShareMeta.getAccessToken = () => "";
+
+  const envCtx = createTestEnvironment(realShareMeta);
+  const client = await envCtx.reportService.createClient({
+    name: "Share URL Test Client",
+    industry: "Media",
+  });
+  const report = await envCtx.reportService.createReport(client.id, {
+    title: "Share URL Import Queue Report",
+    periodStart: "2026-12-01",
+    periodEnd: "2026-12-31",
+  });
+
+  // Ensure direct login wall returns retryable IG_SHARE_LOGIN_REQUIRED (never INVALID_INSTAGRAM_URL)
+  await assert.rejects(
+    () =>
+      realShareMeta.resolveInstagramShareUrl("https://instagram.com/share/LOGIN_WALL_6/", {
+        allowApifyFallback: false,
+      }),
+    (err) => err.code === "IG_SHARE_LOGIN_REQUIRED" && err.retryable === true
+  );
+
+  // Enqueue mixed batch through real importService.submitImport
+  const submitted = await envCtx.importService.submitImport({
+    clientId: client.id,
+    reportId: report.id,
+    sourceType: "bulk_paste",
+    rows: [
+      { rowIndex: 1, url: "https://www.instagram.com/share/BAWDI_9n9I" },
+      { rowIndex: 2, url: "https://www.instagram.com/share/REEL_SHARE_2" },
+      { rowIndex: 3, url: "https://www.instagram.com/p/StdPost3/" },
+      { rowIndex: 4, url: "https://www.instagram.com/reel/StdReel4/" },
+      { rowIndex: 5, url: "https://www.instagram.com/share/TEMP_BLOCKED_5" },
+      { rowIndex: 6, url: "https://www.instagram.com/share/" },
+    ],
+  });
+
+  // Five valid URLs (including 3 /share/ URLs + /p/ + /reel/) entered the queue; empty /share/ failed upfront
+  assert.equal(submitted.total, 6);
+  assert.equal(submitted.pending, 5);
+  assert.equal(submitted.upfrontFailed, 1);
+
+  const queuedItems = await envCtx.models.ImportJobItem.find({ jobId: submitted._id }).lean();
+  assert.equal(queuedItems.length, 5);
+  assert.ok(queuedItems.some((qi) => qi.normalizedUrl === "https://instagram.com/share/BAWDI_9n9I/"));
+
+  // Switch Apify mock quota to exhausted right after REEL_SHARE_2 resolves or test TEMP_BLOCKED_5 with rate limit:
+  // Wait: run first batch, then check TEMP_BLOCKED_5 (which hits HTTP 429 then empty Apify dataset -> RATE_LIMITED!)
+  await processImportJob(submitted.id, {
+    ...envCtx.models,
+    metaApiService: realShareMeta,
+    concurrency: 1,
+    batchSize: 10,
+    delayMs: 0,
+    maxRetries: 1,
+    baseBackoffMs: 0,
+  });
+
+  const savedEntries = await envCtx.models.WorkEntry.find({ reportId: report.id }).lean();
+  assert.equal(savedEntries.length, 4, "BAWDI_9n9I, REEL_SHARE_2, StdPost3, StdReel4 must all save cleanly");
+
+  const shareStaticEntry = savedEntries.find(
+    (e) => e.postUrl === "https://www.instagram.com/share/BAWDI_9n9I"
+  );
+  assert.ok(shareStaticEntry, "Original submitted share URL must be preserved on WorkEntry.postUrl");
+  assert.equal(shareStaticEntry.normalizedUrl, "https://instagram.com/share/BAWDI_9n9I/");
+  assert.equal(shareStaticEntry.canonicalUrl, "https://instagram.com/p/DgohpEfIrdn/");
+  assert.equal(shareStaticEntry.pagePostId, "DgohpEfIrdn");
+  assert.equal(shareStaticEntry.category, "Static Post");
+  assert.equal(shareStaticEntry.likes, 2549);
+  assert.equal(shareStaticEntry.comments, 212);
+  assert.equal(shareStaticEntry.views, null);
+
+  const shareReelEntry = savedEntries.find(
+    (e) => e.postUrl === "https://www.instagram.com/share/REEL_SHARE_2"
+  );
+  assert.ok(shareReelEntry);
+  assert.equal(apifyPrimaryFailedOnDisabled, true, "Primary token restriction triggered fallback to secondary");
+  assert.equal(shareReelEntry.canonicalUrl, "https://instagram.com/reel/RealReelShort2/");
+  assert.equal(shareReelEntry.pagePostId, "RealReelShort2");
+  assert.equal(shareReelEntry.category, "Reel");
+  assert.equal(shareReelEntry.views, 74200);
+  assert.equal(shareReelEntry.likes, 900);
+  assert.equal(shareReelEntry.comments, 44);
+
+  const stdReelEntry = savedEntries.find(
+    (e) => e.postUrl === "https://www.instagram.com/reel/StdReel4/"
+  );
+  assert.equal(stdReelEntry.views, 12800);
+
+  // Verify temporary 429 failure on /share/TEMP_BLOCKED_5 was NOT classified as INVALID_INSTAGRAM_URL
+  const failedItems = await envCtx.models.FailedImportItem.find({ jobId: submitted._id }).lean();
+  const tempFail = failedItems.find((f) => f.originalUrl.includes("TEMP_BLOCKED_5"));
+  assert.ok(tempFail);
+  assert.equal(tempFail.errorCode, "RATE_LIMITED");
+  assert.equal(tempFail.retryable, true);
+
+  const invalidShareFail = failedItems.find((f) => f.originalUrl === "https://www.instagram.com/share/");
+  assert.ok(invalidShareFail);
+  assert.equal(invalidShareFail.errorCode, "INVALID_INSTAGRAM_URL");
+  assert.equal(invalidShareFail.retryable, false);
+
+  // Verify duplicate detection works on re-submitting the original share link
+  const dupSubmit = await envCtx.importService.submitImport({
+    clientId: client.id,
+    reportId: report.id,
+    sourceType: "single_link",
+    rows: [{ rowIndex: 1, url: "https://www.instagram.com/share/BAWDI_9n9I" }],
+  });
+  assert.equal(dupSubmit.duplicate, 1);
+  assert.equal(dupSubmit.pending, 0);
+});
+
 
 

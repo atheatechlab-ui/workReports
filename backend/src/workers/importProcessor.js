@@ -246,6 +246,7 @@ export async function processImportJob(jobId, options = {}) {
                 importJobId: job._id,
                 postUrl: item.originalUrl,
                 normalizedUrl: item.normalizedUrl,
+                canonicalUrl: fetched.canonicalUrl || "",
                 platform: item.platform,
                 deliverable:
                   item.overrides?.deliverable ||
